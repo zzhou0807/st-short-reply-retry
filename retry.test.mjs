@@ -9,16 +9,16 @@ const answer = (mes, rest = {}) => ({ is_user: false, mes, ...rest });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture({ outcomes = [], wait, outcomeError } = {}) {
-    const settings = { enabled: true, model: 'legacy-model' };
+    const settings = { enabled: true, models: ['legacy-model'] };
     const ctx = {
         chat: [], chatId: 'chat-1', characterId: '0', mainApi: 'openai', onlineStatus: 'connected',
         powerUserSettings: {}, chatCompletionSettings: { chat_completion_source: 'custom', custom_url: 'local' },
-        getChatCompletionModel: () => settings.model,
+        getChatCompletionModel: () => 'legacy-model',
     };
     let busy = false;
     let calls = 0;
     const stages = [];
-    const ready = (fields = {}) => retry.request({ model: 'legacy-model', ...fields });
+    const ready = (fields = {}) => retry.request({ model: ctx.getChatCompletionModel(), ...fields });
     const retry = createIntegration({
         getContext: () => ctx, read: () => settings, isBusy: () => busy,
         report: (stage, index, count) => stages.push([stage, index, count]),
@@ -66,6 +66,31 @@ test('short reply is replaced and the user message remains a single identical ob
     assert.equal(f.ctx.chat.length, 2);
     assert.equal(f.ctx.chat[1].mes, message);
     assert.deepEqual(f.stages.at(-1), ['success', 2, 100]);
+});
+
+test('retries separate turns on two allowed models and ignores a third model', async () => {
+    const f = fixture({ outcomes: [message, message] });
+    f.settings.models.push('another-legacy-model');
+    f.original('短');
+    await tick();
+    assert.equal(f.stats(), 1);
+    f.ctx.getChatCompletionModel = () => 'another-legacy-model';
+    f.original('短');
+    await tick();
+    assert.equal(f.stats(), 2);
+    assert.equal(f.ctx.chat.at(-1).mes, message);
+    f.ctx.getChatCompletionModel = () => 'different-model';
+    f.original('短');
+    await tick();
+    assert.equal(f.stats(), 2);
+});
+
+test('request for a different allowed model does not count as the selected model request', async () => {
+    const f = fixture();
+    f.settings.models.push('another-legacy-model');
+    f.original('短', { data: { model: 'another-legacy-model' } });
+    await tick();
+    assert.equal(f.stats(), 0);
 });
 
 test('original request plus no more than ten retries on continuously short replies', async () => {
@@ -131,6 +156,11 @@ for (const [name, change] of [
     ['edits user text', f => { f.ctx.chat[0].mes = 'edited'; }],
     ['edits the assistant reply', f => { f.ctx.chat[1].mes = 'edited'; }],
     ['switches model', f => { f.ctx.getChatCompletionModel = () => 'new'; }],
+    ['switches to another allowed model', f => {
+        f.settings.models.push('another-legacy-model');
+        f.ctx.getChatCompletionModel = () => 'another-legacy-model';
+    }],
+    ['removes the current model from the allowlist', f => { f.settings.models = ['another-legacy-model']; }],
     ['starts another generation', f => f.retry.start('continue', {}, false)],
     ['hits Stop', f => f.retry.cancel()],
     ['opens the message editor or another request locks the UI', f => f.setBusy(true)],

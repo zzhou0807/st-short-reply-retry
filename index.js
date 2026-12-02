@@ -2,6 +2,7 @@ import * as script from '../../../../script.js';
 import { createIntegration, modelId } from './integration.mjs';
 import { mountPanel } from './panel.js';
 import { MAX_RETRIES, MIN_CHARACTERS } from './retry-core.mjs';
+import { normalizeSettings } from './settings.mjs';
 
 const NAME = '短回复自动重试';
 const KEY = 'st-short-reply-retry';
@@ -10,10 +11,7 @@ const context = () => globalThis.SillyTavern?.getContext?.();
 function init() {
     const ctx = context();
     if (!ctx?.extensionSettings || document.getElementById(KEY)) return;
-    const read = () => {
-        const saved = context().extensionSettings[KEY];
-        return { enabled: saved?.enabled === true, model: typeof saved?.model === 'string' ? saved.model : '' };
-    };
+    const read = () => normalizeSettings(context().extensionSettings[KEY]);
     const { eventSource, eventTypes } = ctx;
     const required = ['GENERATION_STARTED', 'CHAT_COMPLETION_SETTINGS_READY', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'CHAT_CHANGED'];
     const supported = typeof script.setSendButtonState === 'function' && typeof ctx.generate === 'function'
@@ -23,7 +21,7 @@ function init() {
         read,
         save(settings) {
             integration?.cancel();
-            context().extensionSettings[KEY] = settings;
+            context().extensionSettings[KEY] = normalizeSettings(settings);
             context().saveSettingsDebounced();
         },
         currentModel: () => modelId(context()),

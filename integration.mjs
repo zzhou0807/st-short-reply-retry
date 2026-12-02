@@ -9,7 +9,7 @@ function scopeFor(ctx, settings) {
     const model = modelId(ctx);
     const chatId = ctx.getCurrentChatId?.() ?? ctx.chatId;
     const api = ctx.chatCompletionSettings;
-    if (!settings.enabled || !model || model !== settings.model || !chatId
+    if (!settings.enabled || !model || !settings.models.includes(model) || !chatId
         || ctx.groupId || ctx.characterId == null || !Array.isArray(ctx.chat)
         || ctx.onlineStatus === 'no_connection' || ctx.powerUserSettings?.auto_swipe
         || (ctx.powerUserSettings?.auto_continue?.enabled && ctx.powerUserSettings.auto_continue.allow_chat_completions)) return null;
