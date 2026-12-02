@@ -1,0 +1,11 @@
+{
+  "display_name": "短回复自动重试 · Short Reply Retry",
+  "loading_order": 100,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "author": "zzhou0807",
+  "version": "1.0.0",
+  "homePage": "https://github.com/zzhou0807/st-short-reply-retry",
+  "auto_update": false
+}
