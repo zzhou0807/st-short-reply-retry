@@ -35,27 +35,3 @@ export function waitForRetry(ms, signal) {
     });
 }
 
-// observe/retry return null for unknown, unsafe, or unsupported outcomes.
-// Keep the original attempt outside this budget, and charge one slot before
-// calling the host, even if it throws or fails to produce a reply.
-export async function runRetryLoop(initial, { signal, isCurrent, retry, update, wait = waitForRetry }) {
-    let result = initial;
-    for (let attempt = 0; ; attempt++) {
-        if (signal.aborted || !result || !isCurrent(result)) return;
-        if (result.count >= MIN_CHARACTERS) {
-            if (attempt) update('success', attempt, result.count);
-            return;
-        }
-        if (attempt === MAX_RETRIES) {
-            update('limit', attempt, result.count);
-            return;
-        }
-        const next = attempt + 1;
-        update('waiting', next, result.count);
-        await wait(retryDelay(next), signal);
-        if (signal.aborted || !isCurrent(result)) return;
-        update('retrying', next, result.count);
-        result = await retry(result);
-        if (!signal.aborted && !result) update('not-retried', next);
-    }
-}

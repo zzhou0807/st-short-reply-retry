@@ -1,185 +1,278 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { countBody, MAX_RETRIES, retryDelay, waitForRetry } from './retry-core.mjs';
-import { createIntegration } from './integration.mjs';
+import { createIntegration, GENERATE_PATH } from './integration.mjs';
+import { inspectWire } from './buffered-response.mjs';
 
-const message = '好'.repeat(100);
-const input = () => ({ is_user: true, mes: '一条用户消息' });
-const answer = (mes, rest = {}) => ({ is_user: false, mes, ...rest });
+const long = '字'.repeat(100);
+const finalText = '验'.repeat(100);
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const frame = data => 'data: ' + (typeof data === 'string' ? data : JSON.stringify(data)) + '\n\n';
+const delta = content => frame({ choices: [{ index: 0, delta: { content } }] });
+const stopFrame = frame({ choices: [{ finish_reason: 'stop' }] });
+const complete = content => delta(content) + stopFrame + frame('[DONE]');
+const sse = wire => new Response(wire, { headers: { 'Content-Type': 'text/event-stream' } });
+const json = (body, status = 200) => Response.json(body, { status });
+const normalJson = content => json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
 
-function fixture({ outcomes = [], wait, outcomeError } = {}) {
-    const settings = { enabled: true, models: ['legacy-model'] };
+function fixture({ outcomes = [], wait, source = 'custom', stream = true, enabled = true } = {}) {
+    const settings = { enabled, models: ['legacy-model', 'second-model'] };
     const ctx = {
-        chat: [], chatId: 'chat-1', characterId: '0', mainApi: 'openai', onlineStatus: 'connected',
-        powerUserSettings: {}, chatCompletionSettings: { chat_completion_source: 'custom', custom_url: 'local' },
+        chat: [{ is_user: true, mes: '一条用户消息' }],
+        chatId: 'chat-1', characterId: '0', mainApi: 'openai', onlineStatus: 'connected',
+        powerUserSettings: {},
+        chatCompletionSettings: { chat_completion_source: source, custom_url: 'local' },
         getChatCompletionModel: () => 'legacy-model',
     };
-    let busy = false;
-    let calls = 0;
+    const calls = [];
     const stages = [];
-    const ready = (fields = {}) => retry.request({ model: ctx.getChatCompletionModel(), ...fields });
-    const retry = createIntegration({
-        getContext: () => ctx, read: () => settings, isBusy: () => busy,
-        report: (stage, index, count) => stages.push([stage, index, count]),
-        wait: wait ?? (async () => {}), defer: fn => setImmediate(fn),
-        async generate() {
-            assert.equal(busy, false, 'must not overlap another request');
-            busy = true;
-            retry.start('regenerate', { automatic_trigger: true }, false);
-            if (!ctx.chat.at(-1).is_user) ctx.chat.pop();
-            ready();
-            const next = calls++;
-            if (outcomes[next] !== null) ctx.chat.push(answer(outcomes[next] ?? '短'));
-            retry.end(ctx.chat.length);
-            await Promise.resolve();
-            busy = false;
-            if (outcomes[next] === null) throw outcomeError ?? new TypeError('Network error');
+    const native = new AbortController();
+    const extension = createIntegration({
+        getContext: () => ctx, read: () => settings,
+        nativeFetch(input, init) {
+            const outcome = outcomes[calls.length] ?? (() => sse(complete('后端的短回复')));
+            calls.push({ input, init });
+            return Promise.resolve().then(() => outcome(input, init));
         },
+        report: (...args) => stages.push(args),
+        wait: wait ?? (async () => {}),
     });
-    function original(text, { data = {}, abort = false, duplicateEnd = false, started = true, kind = 'normal' } = {}) {
-        retry.start(kind, {}, false);
-        ctx.chat.push(input());
-        if (started) ready(data);
-        if (text !== null) ctx.chat.push(typeof text === 'string' ? answer(text) : text);
-        retry.end(ctx.chat.length);
-        if (duplicateEnd) retry.end(ctx.chat.length);
-        if (abort) retry.cancel();
+    function body(extra) {
+        return { type: 'normal', stream, model: ctx.getChatCompletionModel(), messages: [{ role: 'user', content: 'one prompt' }],
+            chat_completion_source: source, ...extra };
     }
-    return { ctx, settings, stages, retry, original, stats: () => calls, setBusy: value => { busy = value; } };
+    function send(data, { input = GENERATE_PATH, method = 'POST' } = {}) {
+        return extension.fetch(input, { method, signal: native.signal, body: JSON.stringify(data), headers: { 'Content-Type': 'application/json' } });
+    }
+    function begin(extra) {
+        const data = body(extra);
+        extension.start(data.type, {}, false);
+        extension.request(data);
+        return send(data);
+    }
+    return { extension, ctx, settings, begin, send, body, calls, stages, native };
 }
 
-test('counts Chinese characters and grapheme clusters, not whitespace; exactly 100 qualifies', () => {
+test('counts Chinese words and graphemes without whitespace', () => {
     assert.equal(countBody(' 中文\n\u200b 👨‍👩‍👧‍👦 e\u0301'), 4);
-    assert.equal(countBody(' \n'), 0);
-    assert.equal(countBody(message.slice(1)), 99);
-    assert.equal(countBody(message), 100);
+    assert.equal(countBody(long.slice(1)), 99);
+    assert.equal(countBody(long), 100);
 });
 
-test('short reply is replaced and the user message remains a single identical object', async () => {
-    const f = fixture({ outcomes: ['还是短', message] });
-    f.original('短', { duplicateEnd: true });
-    const firstUser = f.ctx.chat[0];
-    await tick();
-    assert.equal(f.stats(), 2);
-    assert.equal(f.ctx.chat[0], firstUser);
-    assert.equal(f.ctx.chat.length, 2);
-    assert.equal(f.ctx.chat[1].mes, message);
-    assert.deepEqual(f.stages.at(-1), ['success', 2, 100]);
+test('normal stream is replayed byte-for-byte in one original generation at 100 characters', async () => {
+    const wire = complete(long);
+    const f = fixture({ outcomes: [() => sse(wire)] });
+    const result = await f.begin();
+    assert.equal(await result.text(), wire);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.ctx.chat.length, 1);
+    assert.deepEqual(f.stages.at(-1), ['success', 0, 100]);
 });
 
-test('retries separate turns on two allowed models and ignores a third model', async () => {
-    const f = fixture({ outcomes: [message, message] });
-    f.settings.models.push('another-legacy-model');
-    f.original('短');
+test('short and incomplete attempts stay hidden; host only receives the third response', async () => {
+    let resume;
+    const wait = () => new Promise(resolve => { resume = resolve; });
+    const rejected = '一号短回复';
+    const broken = '坏'.repeat(100);
+    const success = complete(finalText);
+    const f = fixture({ outcomes: [() => sse(complete(rejected)), () => sse(delta(broken)), () => sse(success)], wait });
+    let delivered = null;
+    const job = f.begin().then(async response => { delivered = await response.text(); });
     await tick();
-    assert.equal(f.stats(), 1);
-    f.ctx.getChatCompletionModel = () => 'another-legacy-model';
-    f.original('短');
+    assert.equal(f.calls.length, 1);
+    assert.equal(delivered, null);
+    resume();
     await tick();
-    assert.equal(f.stats(), 2);
-    assert.equal(f.ctx.chat.at(-1).mes, message);
-    f.ctx.getChatCompletionModel = () => 'different-model';
-    f.original('短');
-    await tick();
-    assert.equal(f.stats(), 2);
+    assert.equal(f.calls.length, 2);
+    assert.equal(delivered, null);
+    resume();
+    await job;
+    assert.equal(f.calls.length, 3);
+    assert.equal(delivered, success);
+    assert.ok(!delivered.includes(rejected) && !delivered.includes(broken));
+    assert.equal(f.ctx.chat.length, 1);
+    assert.ok(f.calls.every(call => call.init.body === f.calls[0].init.body && call.input === GENERATE_PATH));
 });
 
-test('request for a different allowed model does not count as the selected model request', async () => {
+test('even a long stream is not released before it reaches completion', async () => {
+    let source;
+    const encoder = new TextEncoder();
+    const f = fixture({ outcomes: [() => new Response(new ReadableStream({ start(c) { source = c; c.enqueue(encoder.encode(delta(long))); } }))] });
+    let resolved = false;
+    const job = f.begin().then(response => { resolved = true; return response.text(); });
+    await tick();
+    assert.equal(resolved, false);
+    source.enqueue(encoder.encode(stopFrame + frame('[DONE]')));
+    source.close();
+    assert.equal(await job, complete(long));
+});
+
+test('stream body failure after 100 characters is retried, not shown', async () => {
+    let n = 0;
+    const broken = () => new Response(new ReadableStream({
+        pull(controller) {
+            if (++n === 1) controller.enqueue(new TextEncoder().encode(delta(long)));
+            else controller.error(new Error('reset by peer'));
+        },
+    }));
+    const f = fixture({ outcomes: [broken, () => sse(complete(finalText))] });
+    assert.equal(await (await f.begin()).text(), complete(finalText));
+    assert.equal(f.calls.length, 2);
+});
+
+test('zero-byte, connection error and do request failed all permit hidden retries', async () => {
+    const f = fixture({ outcomes: [
+        () => { throw new TypeError('Failed to fetch'); },
+        () => sse(''),
+        () => json({ error: { message: 'do request failed' } }, 502),
+        () => sse(complete(finalText)),
+    ] });
+    assert.equal(await (await f.begin()).text(), complete(finalText));
+    assert.equal(f.calls.length, 4);
+});
+
+test('the retry cap gives a clean error with no discarded reply text', async () => {
     const f = fixture();
-    f.settings.models.push('another-legacy-model');
-    f.original('短', { data: { model: 'another-legacy-model' } });
-    await tick();
-    assert.equal(f.stats(), 0);
+    const res = await f.begin();
+    assert.equal(f.calls.length, 1 + MAX_RETRIES);
+    assert.equal(res.status, 502);
+    const error = (await res.json()).error.message;
+    assert.match(error, /10/);
+    assert.ok(!error.includes('后端的短回复'));
+    assert.equal(f.stages.at(-1)[0], 'limit');
+    assert.equal(f.ctx.chat.length, 1);
 });
 
-test('original request plus no more than ten retries on continuously short replies', async () => {
-    const f = fixture();
-    f.original('短');
-    await tick();
-    assert.equal(f.stats(), MAX_RETRIES);
-    assert.deepEqual(f.stages.at(-1), ['limit', 10, 1]);
-    assert.equal(f.ctx.chat.length, 2);
+test('non-streaming makes the same hidden retries', async () => {
+    const f = fixture({ stream: false, outcomes: [() => normalJson('短'), () => normalJson(finalText)] });
+    assert.equal((await (await f.begin()).json()).choices[0].message.content, finalText);
+    assert.equal(f.calls.length, 2);
 });
 
-test('a sent request with no reply, then a network error on retry, can recover', async () => {
-    const f = fixture({ outcomes: [null, message] });
-    f.original(null);
-    await tick();
-    assert.equal(f.stats(), 2);
-    assert.deepEqual(f.stages[0], ['waiting', 1, 0]);
-    assert.deepEqual(f.stages.at(-1), ['success', 2, 100]);
+test('Gemini native stream recognizes finishReason and excludes thoughts', async () => {
+    const part = (parts, finishReason) => frame({ candidates: [{ content: { parts }, finishReason }] });
+    const good = part([{ text: finalText }]) + part([], 'STOP');
+    const reasoningOnly = part([{ thought: true, text: long }]) + part([], 'STOP');
+    const f = fixture({ source: 'makersuite', outcomes: [() => sse(reasoningOnly), () => sse(good)] });
+    assert.equal(await (await f.begin()).text(), good);
+    assert.equal(f.calls.length, 2);
 });
 
-test('placeholder with no body counts as empty; reasoning alone is not counted', async () => {
-    const f = fixture({ outcomes: [message] });
-    f.original(answer('...', { extra: { reasoning: message } }));
-    await tick();
-    assert.deepEqual(f.stages[0], ['waiting', 1, 0]);
+test('Gemini non-streaming uses the native backend choices wrapper', async () => {
+    const f = fixture({ source: 'makersuite', stream: false, outcomes: [
+        () => json({ error: { message: 'Google AI Studio Candidate text empty' } }),
+        () => json({ choices: [{ message: { content: long } }], responseContent: { parts: [{ text: long }] } }),
+    ] });
+    assert.equal((await (await f.begin()).json()).choices[0].message.content, long);
+    assert.equal(f.calls.length, 2);
 });
 
-test('known fatal errors during automatic retry stop the chain', async () => {
-    const f = fixture({ outcomes: [null, message], outcomeError: Error('Got response status 401') });
-    f.original(null);
-    await tick();
-    assert.equal(f.stats(), 1);
-    assert.equal(f.stages.at(-1)[0], 'not-retried');
+test('SSE understands CRLF, comment heartbeats, multi-line data and a normal finish reason without DONE', () => {
+    const reply = ':heartbeat\r\ndata: {"choices": [\r\ndata: {"delta":{"content":"'+ long +'"},"finish_reason":"stop"}]}\r\n\r\n';
+    assert.deepEqual(inspectWire(reply, { stream: true, source: 'custom' }), { reason: 'finished', count: 100 });
+    assert.equal(inspectWire(reply.slice(0, -2), { stream: true, source: 'custom' }).reason, 'incomplete');
+    assert.equal(inspectWire(delta(long), { stream: true, source: 'custom' }).reason, 'incomplete');
+    assert.equal(inspectWire(delta(long) + frame('[DONE]'), { stream: true, source: 'custom' }).reason, 'incomplete');
+    assert.equal(inspectWire('data: nope\n\n' + complete(long), { stream: true, source: 'custom' }).reason, 'incomplete');
 });
 
-for (const [name, prepare, text, options] of [
-    ['100-character reply', () => {}, message, {}],
-    ['cancelled generation', () => {}, '', { abort: true }],
-    ['no model request dispatched', () => {}, null, { started: false }],
-    ['different sent model', () => {}, '短', { data: { model: 'new-model' } }],
-    ['different selected model', f => { f.ctx.getChatCompletionModel = () => 'new-model'; }, '短', {}],
-    ['group chat', f => { f.ctx.groupId = 'g'; }, '短', {}],
-    ['extension disabled', f => { f.settings.enabled = false; }, '短', {}],
-    ['native auto-swipe', f => { f.ctx.powerUserSettings.auto_swipe = true; }, '短', {}],
-    ['tool calls', () => {}, '短', { data: { tools: [{ type: 'function' }] } }],
-    ['JSON-schema reply', () => {}, '短', { data: { json_schema: {} } }],
-    ['old swipe variants', () => {}, answer('短', { swipes: ['短', '另一个版本'] }), {}],
-    ['media attachment', () => {}, answer('短', { extra: { media: ['example'] } }), {}],
-    ['continuation', () => {}, '短', { kind: 'continue' }],
+test('a stream that reaches its token limit is not returned as complete', async () => {
+    const capped = delta(long) + frame({ choices: [{ finish_reason: 'length' }] }) + frame('[DONE]');
+    const f = fixture({ outcomes: [() => sse(capped), () => sse(complete(finalText))] });
+    assert.equal(await (await f.begin()).text(), complete(finalText));
+    assert.equal(f.calls.length, 2);
+});
+
+test('inline reasoning and separate reasoning do not meet the body threshold', () => {
+    const wire = frame({ choices: [{ delta: { reasoning_content: long } }] }) + complete('<think>' + long + '</think>短');
+    assert.deepEqual(inspectWire(wire, { stream: true, source: 'custom' }), { reason: 'finished', count: 1 });
+});
+
+for (const [name, outcome] of [
+    ['HTTP 401', () => json({ error: { message: 'authentication' } }, 401)],
+    ['HTTP 429', () => json({ error: { message: 'rate_limit' } }, 429)],
+    ['structured permanent error wrapped in HTTP 500', () => json({ error: { status: 'PERMISSION_DENIED' } }, 500)],
+    ['safety finish', () => sse(delta(long) + frame({ choices: [{ finish_reason: 'content_filter' }] }) + frame('[DONE]'))],
+    ['tool-result-shaped response', () => sse(frame({ choices: [{ delta: { tool_calls: [{ id: 't' }] } }] }) + frame('[DONE]'))],
 ]) {
-    test(`does not retry: ${name}`, async () => {
-        const f = fixture();
-        prepare(f);
-        f.original(text, options);
-        await tick();
-        assert.equal(f.stats(), 0);
+    test('does not retry ' + name, async () => {
+        const f = fixture({ outcomes: [outcome] });
+        const res = await f.begin();
+        assert.equal(f.calls.length, 1);
+        assert.equal(res.ok, false);
+        assert.equal(f.stages.at(-1)[0], 'failed');
     });
 }
+
+test('the host abort signal cancels in-flight buffering without exposing unread content', async () => {
+    let cancelled = false;
+    const f = fixture({ outcomes: [() => new Response(new ReadableStream({ cancel() { cancelled = true; } }))] });
+    const job = f.begin();
+    await tick();
+    f.native.abort();
+    await assert.rejects(job, { name: 'AbortError' });
+    assert.equal(cancelled, true);
+    assert.equal(f.calls.length, 1);
+});
 
 for (const [name, change] of [
-    ['switches chat', f => { f.ctx.chatId = 'chat-2'; }],
-    ['changes upstream', f => { f.ctx.chatCompletionSettings.custom_url = 'other'; }],
-    ['edits user text', f => { f.ctx.chat[0].mes = 'edited'; }],
-    ['edits the assistant reply', f => { f.ctx.chat[1].mes = 'edited'; }],
-    ['switches model', f => { f.ctx.getChatCompletionModel = () => 'new'; }],
-    ['switches to another allowed model', f => {
-        f.settings.models.push('another-legacy-model');
-        f.ctx.getChatCompletionModel = () => 'another-legacy-model';
-    }],
-    ['removes the current model from the allowlist', f => { f.settings.models = ['another-legacy-model']; }],
-    ['starts another generation', f => f.retry.start('continue', {}, false)],
-    ['hits Stop', f => f.retry.cancel()],
-    ['opens the message editor or another request locks the UI', f => f.setBusy(true)],
+    ['explicit stop', f => f.extension.cancel()],
+    ['switch chats', f => { f.ctx.chatId = 'chat-2'; }],
+    ['switch to another allowed model', f => { f.ctx.getChatCompletionModel = () => 'second-model'; }],
+    ['edit the user turn', f => { f.ctx.chat[0].mes = 'edited'; }],
+    ['remove this model', f => { f.settings.models = ['second-model']; }],
 ]) {
-    test(`cancels pending request if user ${name}`, async () => {
-        let release;
-        const f = fixture({ wait: () => new Promise(resolve => { release = resolve; }) });
-        f.original('短');
+    test('does not send another request after ' + name, async () => {
+        let resume;
+        const f = fixture({ wait: () => new Promise(resolve => { resume = resolve; }) });
+        const job = f.begin();
         await tick();
-        assert.equal(typeof release, 'function');
         change(f);
-        release();
-        await tick();
-        assert.equal(f.stats(), 0);
-        assert.equal(f.stages.at(-1)[0], 'cancelled');
+        resume();
+        await assert.rejects(job, { name: 'AbortError' });
+        assert.equal(f.calls.length, 1);
     });
 }
 
-test('backoff is bounded, and cancellation interrupts an outstanding backoff timer', async () => {
+for (const [name, setup, extra] of [
+    ['disabled', f => { f.settings.enabled = false; }],
+    ['model outside the allowlist', f => { f.ctx.getChatCompletionModel = () => 'new-model'; }],
+    ['group chat', f => { f.ctx.groupId = 'g'; }],
+    ['native auto-swipe', f => { f.ctx.powerUserSettings.auto_swipe = true; }],
+    ['native auto-continue', f => { f.ctx.powerUserSettings.auto_continue = { enabled: true, allow_chat_completions: true }; }],
+    ['tool request', () => {}, { tools: [{ type: 'function' }] }],
+    ['structured request', () => {}, { json_schema: {} }],
+    ['web search', () => {}, { enable_web_search: true }],
+    ['second swipe', () => {}, { n: 2 }],
+    ['continue', () => {}, { type: 'continue' }],
+    ['quiet request', () => {}, { type: 'quiet' }],
+]) {
+    test('does not intercept: ' + name, async () => {
+        const f = fixture();
+        setup(f);
+        assert.match(await (await f.begin(extra)).text(), /后端的短回复/);
+        assert.equal(f.calls.length, 1);
+        assert.equal(f.stages.length, 0);
+    });
+}
+
+test('quiet generation and unrelated requests do not consume the exact foreground ticket', async () => {
+    const f = fixture({ outcomes: [() => sse(complete('未拦截')), () => sse(complete('不同路径')), () => sse(complete('不同载荷')), () => sse(complete(finalText))] });
+    const intended = f.body();
+    const quiet = f.body({ type: 'quiet', stream: false });
+    f.extension.start('normal', {}, false);
+    f.extension.start('quiet', {}, false);
+    f.extension.request(quiet);
+    assert.match(await (await f.send(quiet)).text(), /未拦截/);
+    f.extension.request(intended);
+    assert.match(await (await f.send(intended, { input: 'https://example.invalid/api/backends/chat-completions/generate' })).text(), /不同路径/);
+    assert.match(await (await f.send({ ...intended, model: 'second-model' })).text(), /不同载荷/);
+    assert.equal(await (await f.send(intended)).text(), complete(finalText));
+    assert.deepEqual(f.stages.map(step => step[0]), ['reading', 'success']);
+    assert.notEqual(f.calls[3].init.signal, f.native.signal);
+});
+
+test('backoff is bounded and wakeable by cancellation', async () => {
     assert.deepEqual([1, 2, 3, 4, 10].map(retryDelay), [1500, 3000, 6000, 6000, 6000]);
     const session = new AbortController();
     const delay = waitForRetry(6000, session.signal);

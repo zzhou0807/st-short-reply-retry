@@ -1,23 +1,26 @@
-import { countBody, runRetryLoop, MIN_CHARACTERS } from './retry-core.mjs';
+import { fetchQualified } from './buffered-response.mjs';
+
+export const GENERATE_PATH = '/api/backends/chat-completions/generate';
+const SOURCES = new Set(['custom', 'openai', 'openrouter', 'makersuite', 'vertexai']);
+const TICKET_TTL = 5000;
 
 export function modelId(ctx) {
-    if (ctx.mainApi !== 'openai') return '';
+    if (ctx?.mainApi !== 'openai') return '';
     return String(ctx.getChatCompletionModel?.() ?? '').trim();
 }
 
 function scopeFor(ctx, settings) {
     const model = modelId(ctx);
-    const chatId = ctx.getCurrentChatId?.() ?? ctx.chatId;
-    const api = ctx.chatCompletionSettings;
+    const chatId = ctx?.getCurrentChatId?.() ?? ctx?.chatId;
+    const api = ctx?.chatCompletionSettings;
     if (!settings.enabled || !model || !settings.models.includes(model) || !chatId
-        || ctx.groupId || ctx.characterId == null || !Array.isArray(ctx.chat)
-        || ctx.onlineStatus === 'no_connection' || ctx.powerUserSettings?.auto_swipe
+        || !SOURCES.has(api?.chat_completion_source) || ctx.groupId || ctx.characterId == null
+        || !Array.isArray(ctx.chat) || ctx.onlineStatus === 'no_connection' || ctx.powerUserSettings?.auto_swipe
         || (ctx.powerUserSettings?.auto_continue?.enabled && ctx.powerUserSettings.auto_continue.allow_chat_completions)) return null;
     return {
         chat: ctx.chat, chatId, char: ctx.characterId, model,
-        source: api?.chat_completion_source, url: api?.custom_url,
-        proxy: api?.reverse_proxy, stream: api?.stream_openai,
-        preset: api?.preset_settings_openai,
+        source: api.chat_completion_source, url: api.custom_url,
+        proxy: api.reverse_proxy, stream: api.stream_openai, preset: api.preset_settings_openai,
     };
 }
 
@@ -25,140 +28,91 @@ function sameScope(left, right) {
     return !!left && !!right && Object.keys(left).every(key => left[key] === right[key]);
 }
 
-function matchesAnchor(attempt, chat) {
-    return attempt.anchor && chat[attempt.index] === attempt.anchor && attempt.anchor.mes === attempt.anchorText;
-}
-
-function observe(attempt, chat) {
-    if (!matchesAnchor(attempt, chat)) return null;
-    if (chat.length === attempt.index + 1) return { attempt, reply: null, count: 0 };
-    if (chat.length !== attempt.index + 2) return null;
-    const reply = chat.at(-1);
-    if (!reply || reply.is_user !== false || reply.is_system || reply.extra?.tool_invocations?.length
-        || reply.extra?.media?.length || reply.extra?.image || reply.extra?.file || reply.extra?.attachments?.length
-        || (reply.swipes?.length ?? 0) > 1 || (reply.swipe_id ?? 0) > 0) return null;
-    const text = reply.mes;
-    return { attempt, reply, text, count: text === '...' ? 0 : countBody(text) };
-}
-
-function permanentError(error) {
-    const status = Number(error?.status ?? error?.statusCode
-        ?? /\b(?:status(?: code)?|HTTP)\s*[:=]?\s*(400|401|402|403|404|405|413|422)\b/i.exec(error?.message ?? '')?.[1]);
-    return [400, 401, 402, 403, 404, 405, 413, 422].includes(status) || error?.name === 'AbortError';
-}
-
-export function createIntegration({ getContext, read, isBusy, generate, report, wait, defer = fn => setTimeout(fn, 0) }) {
-    let active = null;
-    let run = null;
-    let launch = null;
-
+export function createIntegration({ getContext, read, nativeFetch, report, wait, now = () => performance.now() }) {
+    let armed = null;
+    let ticket = null;
+    let live = null;
     const getScope = () => scopeFor(getContext(), read());
 
-    function cancel(message = '已取消本轮剩余重试。') {
-        active = null;
-        if (!run) return;
-        run.abort();
-        run = null;
-        report('cancelled', 0, 0, false, message);
+    function clearPending() {
+        armed = null;
+        ticket = null;
+    }
+
+    function cancel() {
+        clearPending();
+        if (!live) return;
+        const session = live;
+        live = null;
+        session.abort();
+        report('cancelled', 0, 0);
     }
 
     function start(type, options, dryRun) {
-        if (dryRun) return;
-        if (launch && launch.run === run && !launch.attempt && type === 'regenerate' && options?.automatic_trigger === true) {
-            active = launch.attempt = { scope: launch.scope, before: launch.before };
-            return;
-        }
-        // A different real generation (including internal continue or tools) supersedes our retry chain.
+        // Built-in background requests have a distinct type, and never own a ticket.
+        if (dryRun || type === 'quiet') return;
         cancel();
-        if ((type != null && type !== 'normal' && type !== 'regenerate') || options?.automatic_trigger) return;
+        const kind = type ?? 'normal';
+        if (!['normal', 'regenerate'].includes(kind) || options?.automatic_trigger) return;
         const scope = getScope();
-        if (scope) active = { scope };
+        if (scope) armed = { scope, kind };
     }
 
     function request(data) {
-        if (!active) return;
-        const attempt = active;
-        if (attempt.anchor || !sameScope(attempt.scope, getScope()) || data?.model !== attempt.scope.model
-            || data?.tools?.length || data?.json_schema || data?.response_format?.type === 'json_schema'
-            || Number(data?.n ?? 1) > 1) {
-            active = null;
-            return;
-        }
-        const chat = attempt.scope.chat;
-        const tail = chat.at(-1);
-        if (!tail?.is_user || tail.is_system || (attempt.before && !matchesAnchor(attempt.before, chat))) {
-            active = null;
-            return;
-        }
-        attempt.index = chat.length - 1;
-        attempt.anchor = tail;
-        attempt.anchorText = tail.mes;
-    }
-
-    function end(length) {
-        const attempt = active;
-        if (!attempt?.anchor || length !== attempt.scope.chat.length) return;
-        attempt.ended = true;
-        if (launch?.attempt === attempt) return; // The retry's own promise settles after its host cleanup.
-        // Streaming can hide the stop button before it finishes saving. Also give
-        // GENERATION_STOPPED a chance to cancel before interpreting the result.
-        defer(() => {
-            if (active !== attempt) return;
-            active = null;
-            if (!sameScope(attempt.scope, getScope())) return;
-            const result = observe(attempt, attempt.scope.chat);
-            if (result && result.count < MIN_CHARACTERS) void begin(result);
-        });
-    }
-
-    async function begin(initial) {
-        const session = run = new AbortController();
-        const scope = initial.attempt.scope;
-        let finalReported = false;
-        const isCurrent = result => {
-            if (run !== session || !sameScope(scope, getScope()) || isBusy()) return false;
-            const now = observe(result.attempt, scope.chat);
-            return now && now.reply === result.reply && now.text === result.text;
-        };
+        if (!armed || ((data?.type ?? 'normal') !== armed.kind)) return;
+        const { scope } = armed;
+        clearPending();
+        if (!sameScope(scope, getScope()) || data?.model !== scope.model || data?.chat_completion_source !== scope.source
+            || !Array.isArray(data?.messages) || data.tools?.length || data.tool_choice || data.json_schema
+            || (data.response_format?.type && data.response_format.type !== 'text')
+            || data.request_images || data.modalities?.includes?.('audio') || data.modalities?.includes?.('image')
+            || data.enable_web_search || Number(data.n ?? 1) > 1) return;
+        const anchor = scope.chat.at(-1);
+        if (!anchor?.is_user || anchor.is_system) return;
         try {
-            await runRetryLoop(initial, {
-                signal: session.signal, isCurrent, wait,
-                update(stage, index, count) {
-                    const running = stage === 'waiting' || stage === 'retrying';
-                    finalReported = !running;
-                    report(stage, index, count, running);
-                },
-                async retry(previous) {
-                    const call = { run: session, scope, before: previous.attempt };
-                    launch = call;
-                    let fatal = false;
-                    try {
-                        await generate(() => launch === call && run === session && (!active || active === call.attempt),
-                            () => !!call.attempt?.ended);
-                    } catch (error) {
-                        fatal = permanentError(error);
-                    } finally {
-                        if (launch === call) launch = null;
-                        if (active === call.attempt) active = null;
-                    }
-                    const attempt = call.attempt;
-                    if (fatal || run !== session || session.signal.aborted || !attempt?.ended
-                        || !sameScope(scope, getScope()) || isBusy()) return null;
-                    return observe(attempt, scope.chat);
-                },
-            });
-        } catch {
-            if (run === session) {
-                report('not-retried', 0, 0, false);
-                finalReported = true;
-            }
+            ticket = { scope, anchor, anchorText: anchor.mes, chatLength: scope.chat.length,
+                body: JSON.stringify(data), stream: data.stream === true, expires: now() + TICKET_TTL };
+        } catch { /* The native caller can handle an invalid payload. */ }
+    }
+
+    function fetch(input, init) {
+        // Only the exact same-origin POST and body just prepared by SillyTavern's sendOpenAIRequest.
+        // Requests from other extensions, alternate URLs, or mismatched bodies are untouched.
+        if (ticket && now() > ticket.expires) ticket = null;
+        if (!ticket || live || input !== GENERATE_PATH || String(init?.method).toUpperCase() !== 'POST'
+            || init.body !== ticket.body || !init.signal?.addEventListener) return nativeFetch(input, init);
+        const selected = ticket;
+        ticket = null;
+        const isUnchanged = () => sameScope(selected.scope, getScope())
+            && selected.scope.chat.length === selected.chatLength
+            && selected.scope.chat.at(-1) === selected.anchor && selected.anchor.mes === selected.anchorText;
+        // If a matched request loses its scope during preparation, do not leak a candidate by falling back.
+        if (!isUnchanged()) return Promise.reject(new DOMException('Generation context changed', 'AbortError'));
+        return handle(input, init, selected, isUnchanged);
+    }
+
+    async function handle(input, init, selected, isUnchanged) {
+        const controller = new AbortController();
+        live = controller;
+        const source = init.signal;
+        const abort = () => controller.abort();
+        if (source.aborted) abort();
+        else source.addEventListener('abort', abort, { once: true });
+        const isCurrent = () => live === controller && isUnchanged();
+        try {
+            return await fetchQualified(
+                signal => nativeFetch(input, { ...init, signal, redirect: 'manual' }),
+                { signal: controller.signal, isCurrent, stream: selected.stream, source: selected.scope.source, wait,
+                    update: (...args) => { if (live === controller) report(...args); } },
+            );
+        } catch (error) {
+            if (live === controller) report(error?.name === 'AbortError' ? 'cancelled' : 'failed', 0, 0);
+            throw error;
         } finally {
-            if (run === session) {
-                run = null;
-                if (!finalReported) report('cancelled', 0, 0, false, '聊天、模型或生成状态已变化，未继续重试。');
-            }
+            source.removeEventListener('abort', abort);
+            if (live === controller) live = null;
         }
     }
 
-    return { start, request, end, cancel, mutation: () => { if (run && !active && !launch) cancel(); } };
+    return { start, request, fetch, cancel, end: clearPending };
 }
