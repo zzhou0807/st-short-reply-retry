@@ -32,7 +32,7 @@ function init() {
         getContext: context, read, nativeFetch: globalThis.fetch.bind(globalThis),
         report(stage, attempt) {
             const message = {
-                waiting: `上一候选不合格，等待后台重试 ${attempt}/${MAX_RETRIES}。`,
+                waiting: `上次请求失败或正文不足，等待后台重试 ${attempt}/${MAX_RETRIES}。`,
                 reading: attempt ? `后台重试 ${attempt}/${MAX_RETRIES}，成功前不显示正文。` : '正在等待完整回复…',
                 success: `已取得完整且不少于 ${MIN_CHARACTERS} 字的回复。`,
                 limit: `已达 ${MAX_RETRIES} 次重试上限，没有显示任何候选回复。`,

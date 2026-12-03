@@ -19,7 +19,7 @@ export function mountPanel({ read, save, currentModel, cancel }) {
             <button class="menu_button" type="button" data-retry-capture>添加当前模型</button>
             <button class="menu_button" type="button" data-retry-stop disabled>取消本轮生成</button>
         </div>
-        <small>后台最多重试 ${MAX_RETRIES} 次，只显示完整且至少 ${MIN_CHARACTERS} 字的回复。每次请求都可能计费。</small>
+        <small>任何错误、断流、空回复或不足 ${MIN_CHARACTERS} 字都会在后台重试，最多额外 ${MAX_RETRIES} 次；只显示成功结果。每次请求都可能计费。</small>
         <div role="status" aria-live="polite" data-retry-status></div>`;
     const enabled = panel.querySelector('[data-retry-enabled]');
     const list = panel.querySelector('[data-retry-models]');

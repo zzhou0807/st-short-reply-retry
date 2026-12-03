@@ -53,6 +53,17 @@ function fixture({ outcomes = [], wait, source = 'custom', stream = true, enable
     return { extension, ctx, settings, begin, send, body, calls, stages, native };
 }
 
+function assertOriginalRequestReused(f, expectedCalls) {
+    assert.equal(f.calls.length, expectedCalls);
+    const first = f.calls[0];
+    for (const call of f.calls.slice(1)) {
+        assert.equal(call.input, first.input);
+        assert.equal(call.init.method, first.init.method);
+        assert.deepEqual(call.init.headers, first.init.headers);
+        assert.equal(call.init.body, first.init.body);
+    }
+}
+
 test('counts Chinese words and graphemes without whitespace', () => {
     assert.equal(countBody(' 中文\n\u200b 👨‍👩‍👧‍👦 e\u0301'), 4);
     assert.equal(countBody(long.slice(1)), 99);
@@ -131,20 +142,25 @@ test('zero-byte, connection error and do request failed all permit hidden retrie
     assert.equal(f.calls.length, 4);
 });
 
-test('the retry cap gives a clean error with no discarded reply text', async () => {
-    const f = fixture();
+test('persistent errors exhaust exactly 10 retries without leaking their text', async () => {
+    const secret = 'permanent-upstream-secret';
+    const outcomes = Array.from({ length: 1 + MAX_RETRIES },
+        () => () => json({ error: { message: secret } }, 500));
+    const f = fixture({ outcomes });
     const res = await f.begin();
     assert.equal(f.calls.length, 1 + MAX_RETRIES);
     assert.equal(res.status, 502);
     const error = (await res.json()).error.message;
     assert.match(error, /10/);
-    assert.ok(!error.includes('后端的短回复'));
+    assert.ok(!error.includes(secret));
     assert.equal(f.stages.at(-1)[0], 'limit');
     assert.equal(f.ctx.chat.length, 1);
+    assertOriginalRequestReused(f, 1 + MAX_RETRIES);
 });
 
-test('non-streaming makes the same hidden retries', async () => {
-    const f = fixture({ stream: false, outcomes: [() => normalJson('短'), () => normalJson(finalText)] });
+test('non-streaming retries at 99 characters and accepts exactly 100', async () => {
+    const ninetyNine = '短'.repeat(99);
+    const f = fixture({ stream: false, outcomes: [() => normalJson(ninetyNine), () => normalJson(finalText)] });
     assert.equal((await (await f.begin()).json()).choices[0].message.content, finalText);
     assert.equal(f.calls.length, 2);
 });
@@ -188,21 +204,48 @@ test('inline reasoning and separate reasoning do not meet the body threshold', (
     assert.deepEqual(inspectWire(wire, { stream: true, source: 'custom' }), { reason: 'finished', count: 1 });
 });
 
-for (const [name, outcome] of [
-    ['HTTP 401', () => json({ error: { message: 'authentication' } }, 401)],
-    ['HTTP 429', () => json({ error: { message: 'rate_limit' } }, 429)],
-    ['structured permanent error wrapped in HTTP 500', () => json({ error: { status: 'PERMISSION_DENIED' } }, 500)],
-    ['safety finish', () => sse(delta(long) + frame({ choices: [{ finish_reason: 'content_filter' }] }) + frame('[DONE]'))],
-    ['tool-result-shaped response', () => sse(frame({ choices: [{ delta: { tool_calls: [{ id: 't' }] } }] }) + frame('[DONE]'))],
+for (const [name, failure, secret] of [
+    ['HTTP 401', () => json({ error: { message: 'authentication-secret' } }, 401), 'authentication-secret'],
+    ['HTTP 429', () => json({ error: { message: 'rate-limit-secret' } }, 429), 'rate-limit-secret'],
+    ['structured error wrapped in HTTP 500', () => json({ error: { status: 'PERMISSION_DENIED', message: 'permission-secret' } }, 500), 'permission-secret'],
+    ['safety finish', () => sse(delta(long + 'safety-secret') + frame({ choices: [{ finish_reason: 'content_filter' }] }) + frame('[DONE]')), 'safety-secret'],
+    ['tool-result-shaped response', () => sse(frame({ choices: [{ delta: { tool_calls: [
+        { id: 't', function: { name: 'secret_tool', arguments: '{"value":"tool-secret"}' } },
+    ] } }] }) + frame({ choices: [{ finish_reason: 'tool_calls' }] }) + frame('[DONE]')), 'tool-secret'],
 ]) {
-    test('does not retry ' + name, async () => {
-        const f = fixture({ outcomes: [outcome] });
-        const res = await f.begin();
-        assert.equal(f.calls.length, 1);
-        assert.equal(res.ok, false);
-        assert.equal(f.stages.at(-1)[0], 'failed');
+    test('retries ' + name + ' and exposes only the qualified success', async () => {
+        const f = fixture({ outcomes: [failure, () => sse(complete(finalText))] });
+        const delivered = await (await f.begin()).text();
+        assert.equal(delivered, complete(finalText));
+        assertOriginalRequestReused(f, 2);
+        assert.ok(!delivered.includes(secret));
     });
 }
+
+test('HTTP 200 unknown JSON and error:true bodies stay hidden until success', async () => {
+    const f = fixture({ outcomes: [
+        () => json({ unexpected: 'unknown-response-secret' }),
+        () => json({ error: true, message: 'boolean-error-secret' }),
+        () => sse(complete(finalText)),
+    ] });
+    const delivered = await (await f.begin()).text();
+    assert.equal(delivered, complete(finalText));
+    assertOriginalRequestReused(f, 3);
+    assert.ok(!delivered.includes('unknown-response-secret'));
+    assert.ok(!delivered.includes('boolean-error-secret'));
+});
+
+test('SSE machine-code errors stay hidden until a normal completed reply', async () => {
+    const f = fixture({ outcomes: [
+        () => sse(frame({ code: 'MACHINE_CODE_42', message: 'machine-code-secret' })),
+        () => sse(complete(finalText)),
+    ] });
+    const delivered = await (await f.begin()).text();
+    assert.equal(delivered, complete(finalText));
+    assertOriginalRequestReused(f, 2);
+    assert.ok(!delivered.includes('MACHINE_CODE_42'));
+    assert.ok(!delivered.includes('machine-code-secret'));
+});
 
 test('the host abort signal cancels in-flight buffering without exposing unread content', async () => {
     let cancelled = false;
@@ -253,6 +296,15 @@ for (const [name, setup, extra] of [
         assert.match(await (await f.begin(extra)).text(), /后端的短回复/);
         assert.equal(f.calls.length, 1);
         assert.equal(f.stages.length, 0);
+    });
+}
+
+for (const model of ['legacy-model', 'second-model']) {
+    test('retries independently for allowlisted model ' + model, async () => {
+        const f = fixture({ outcomes: [() => sse(complete('短')), () => sse(complete(finalText))] });
+        f.ctx.getChatCompletionModel = () => model;
+        assert.equal(await (await f.begin()).text(), complete(finalText));
+        assertOriginalRequestReused(f, 2);
     });
 }
 

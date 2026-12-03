@@ -1,20 +1,11 @@
 import { countBody, MAX_RETRIES, MIN_CHARACTERS, retryDelay, waitForRetry } from './retry-core.mjs';
 
 const MAX_BYTES = 8 * 1024 * 1024;
-const RETRYABLE_STATUS = new Set([408, 425, 500, 502, 503, 504]);
 const GOOGLE_SOURCES = new Set(['makersuite', 'vertexai']);
-const PERMANENT_ERROR = /quota|rate.?limit|resource_exhausted|unauthenticated|unauthorized|authentication|permission.?denied|forbidden|invalid.?request|invalid.?argument|invalid.?api.?key|insufficient.?balance|not.?found|moderation|content.?filter|(?:prompt|candidate) (?:was )?blocked|额度不足|余额不足|限流/i;
-const TEMPORARY_ERROR = /do request failed|connection reset|econnreset|socket hang.?up|timed?.?out|timeout|overloaded|temporarily unavailable|service unavailable|bad gateway|internal_server_error|fetch failed|network error|(?:candidate text empty|returned no candidate)/i;
 
-function errorKind(data) {
-    if (!(data?.error || data?.quota_error || data?.detail || (typeof data?.message === 'string' && !data?.choices && !data?.candidates))) return null;
-    const error = data.error;
-    const code = Number(error?.status_code ?? error?.statusCode ?? error?.code ?? error?.status ?? data.status);
-    const description = [error, error?.message, error?.type, error?.code, error?.status, data.message, data.detail]
-        .filter(value => typeof value === 'string').join(' ');
-    if (data.quota_error || (code >= 400 && code < 500 && !RETRYABLE_STATUS.has(code)) || PERMANENT_ERROR.test(description)) return 'blocked';
-    if (RETRYABLE_STATUS.has(code) || TEMPORARY_ERROR.test(description)) return 'transient';
-    return 'unknown';
+function hasError(data) {
+    return !!(data?.error || data?.quota_error || data?.detail
+        || (typeof data?.message === 'string' && !data?.choices && !data?.candidates));
 }
 
 function parseJson(text) {
@@ -27,8 +18,7 @@ function bodyCount(parts) {
 }
 
 function readPart(data, google, streaming) {
-    const reason = errorKind(data);
-    if (reason) return { reason };
+    if (hasError(data)) return { reason: 'upstream-error' };
     const options = google ? data?.candidates : data?.choices;
     const candidate = options?.[0];
     if (options?.length > 1 || (candidate?.index != null && candidate.index !== 0)) return { reason: 'unsupported' };
@@ -50,8 +40,7 @@ function readPart(data, google, streaming) {
 export function inspectWire(wire, { stream, source }) {
     if (!stream || wire.trimStart().startsWith('{')) {
         const data = parseJson(wire);
-        const error = errorKind(data);
-        if (error) return { reason: error, count: 0 };
+        if (hasError(data)) return { reason: 'upstream-error', count: 0 };
         if (stream || !data) return { reason: 'incomplete', count: 0 };
         const part = readPart(data, false, false); // SillyTavern wraps native Google JSON as choices[].message.
         if (part.reason) return { reason: part.reason, count: 0 };
@@ -88,7 +77,7 @@ export function inspectWire(wire, { stream, source }) {
 }
 
 async function buffer(response, signal) {
-    if (!response.body) return { blob: new Blob() };
+    if (!response.body) return new Blob();
     const reader = response.body.getReader();
     const stop = () => { void reader.cancel().catch(() => {}); };
     signal.addEventListener('abort', stop, { once: true });
@@ -101,13 +90,10 @@ async function buffer(response, signal) {
             signal.throwIfAborted();
             if (done) break;
             size += value.byteLength;
-            if (size > MAX_BYTES) { stop(); return { reason: 'too-large' }; }
+            if (size > MAX_BYTES) { stop(); return null; }
             chunks.push(value);
         }
-        return { blob: new Blob(chunks) };
-    } catch {
-        signal.throwIfAborted();
-        return { reason: 'transient' };
+        return new Blob(chunks);
     } finally {
         signal.removeEventListener('abort', stop);
         reader.releaseLock();
@@ -120,14 +106,20 @@ function replay(original, blob) {
     return new Response(blob, { status: original.status, statusText: original.statusText, headers });
 }
 
-function failure(reason) {
-    const message = {
-        limit: `后台重试已达到 ${MAX_RETRIES} 次，仍未取得完整且不少于 ${MIN_CHARACTERS} 字的正文。这轮没有显示任何候选回复。`,
-        blocked: '上游拒绝了请求、触发限额或返回非正常结束状态；已停止后台重试。',
-        unknown: '上游返回未识别的错误；已停止后台重试。',
-        unsupported: '此结果不是受支持的文本回复；已停止后台重试。',
-        'too-large': '响应超过后台缓冲上限（8 MiB）；已停止重试。',
-    }[reason];
+function failure(last) {
+    // Only show safe status information, never the discarded response or any of its text.
+    const summary = last.reason === 'http-error'
+        ? (last.status ? `HTTP ${last.status}` : '未收到可读的 HTTP 响应')
+        : ({
+            finished: `正文只有 ${last.count} 字`,
+            'request-failed': '请求失败或读取回复中断',
+            'upstream-error': '上游返回错误',
+            blocked: '回复未正常结束',
+            unsupported: '响应不是受支持的文本回复',
+            incomplete: '没有收到完整的回复',
+            'too-large': '响应超过后台缓冲上限（8 MiB）',
+        })[last.reason];
+    const message = `后台重试已达到 ${MAX_RETRIES} 次，仍未取得完整且不少于 ${MIN_CHARACTERS} 字的正文。最后一次：${summary}。`;
     return new Response(JSON.stringify({ error: { message } }), { status: 502, headers: { 'Content-Type': 'application/json' } });
 }
 
@@ -136,52 +128,48 @@ export async function fetchQualified(send, { signal, isCurrent, update, stream, 
         signal.throwIfAborted();
         if (!isCurrent()) throw new DOMException('Generation context changed', 'AbortError');
     };
-    let lastCount = 0;
+    let last = { count: 0 };
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
         check();
         if (attempt) {
-            update('waiting', attempt, lastCount);
+            update('waiting', attempt, last.count);
             await wait(retryDelay(attempt), signal);
             check();
         }
-        update('reading', attempt, lastCount);
-        let response;
+        update('reading', attempt, last.count);
+        let accepted;
         try {
-            response = await send(signal);
-        } catch (error) {
+            const response = await send(signal);
+            const discard = () => { void response.body?.cancel().catch(() => {}); };
+            if (signal.aborted || !isCurrent()) {
+                discard();
+                check();
+            }
+            if (!response.ok) {
+                // Non-2xx results never contain a qualified reply, regardless of the status code.
+                discard();
+                last = { reason: 'http-error', status: response.status, count: 0 };
+                continue;
+            }
+            const blob = await buffer(response, signal);
             check();
-            if (!(error instanceof TypeError)) throw error;
-            lastCount = 0;
-            continue;
-        }
-        if (signal.aborted || !isCurrent()) {
-            void response.body?.cancel().catch(() => {});
+            if (!blob) {
+                last = { reason: 'too-large', count: 0 };
+                continue;
+            }
+            const wire = await blob.text();
             check();
+            last = inspectWire(wire, { stream, source });
+            if (last.reason === 'finished' && last.count >= MIN_CHARACTERS) accepted = replay(response, blob);
+        } catch {
+            check(); // Only an actual cancellation/context change terminates early.
+            last = { reason: 'request-failed', count: 0 };
         }
-        if (response.type === 'opaqueredirect') { update('failed', attempt, 0); return failure('blocked'); }
-        if (!response.ok && !RETRYABLE_STATUS.has(response.status)) {
-            update('failed', attempt, 0);
-            return response; // Let SillyTavern display ordinary HTTP errors, without retrying them.
-        }
-        const buffered = await buffer(response, signal);
-        check();
-        if (buffered.reason === 'transient') { lastCount = 0; continue; }
-        if (buffered.reason) { update('failed', attempt, 0); return failure(buffered.reason); }
-        const wire = await buffered.blob.text();
-        check();
-        const observed = inspectWire(wire, { stream, source });
-        lastCount = observed.count;
-        if (['blocked', 'unknown', 'unsupported'].includes(observed.reason)) {
-            // A transient transport status can wrap an unclassified generic {error:true}.
-            if (observed.reason === 'unknown' && !response.ok) continue;
-            update('failed', attempt, lastCount);
-            return response.ok ? failure(observed.reason) : replay(response, buffered.blob);
-        }
-        if (response.ok && observed.reason === 'finished' && lastCount >= MIN_CHARACTERS) {
-            update('success', attempt, lastCount);
-            return replay(response, buffered.blob);
+        if (accepted) {
+            update('success', attempt, last.count);
+            return accepted;
         }
     }
-    update('limit', MAX_RETRIES, lastCount);
-    return failure('limit');
+    update('limit', MAX_RETRIES, last.count);
+    return failure(last);
 }
