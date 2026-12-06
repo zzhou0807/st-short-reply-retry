@@ -1,26 +1,58 @@
 import { fetchQualified } from './buffered-response.mjs';
 
 export const GENERATE_PATH = '/api/backends/chat-completions/generate';
+export const SKIP_REASONS = Object.freeze({
+    UNSUPPORTED_TYPE: 'unsupported-type',
+    NOT_CHAT_COMPLETION: 'not-chat-completion',
+    MODEL_NOT_ALLOWED: 'model-not-allowed',
+    GROUP_CHAT: 'group-chat',
+    NO_CHAT: 'no-chat',
+    UNSUPPORTED_SOURCE: 'unsupported-source',
+    OFFLINE: 'offline',
+    AUTO_SWIPE: 'auto-swipe',
+    AUTO_CONTINUE: 'auto-continue',
+    SCOPE_CHANGED: 'scope-changed',
+    TOOLS: 'tools',
+    STRUCTURED_OUTPUT: 'structured-output',
+    MULTIMODAL: 'multimodal',
+    WEB_SEARCH: 'web-search',
+    MULTI_CHOICE: 'multi-choice',
+    INVALID_ANCHOR: 'invalid-anchor',
+    INVALID_PAYLOAD: 'invalid-payload',
+});
 const SOURCES = new Set(['custom', 'openai', 'openrouter', 'makersuite', 'vertexai']);
+const TYPES = new Set(['normal', 'regenerate', 'swipe']);
 const TICKET_TTL = 5000;
 
 export function modelId(ctx) {
     if (ctx?.mainApi !== 'openai') return '';
-    return String(ctx.getChatCompletionModel?.() ?? '').trim();
+    try {
+        return String(ctx.getChatCompletionModel?.() ?? '').trim();
+    } catch {
+        return '';
+    }
 }
 
-function scopeFor(ctx, settings) {
+function evaluateScope(ctx, settings) {
+    if (settings.enabled !== true) return { reason: 'disabled' }; // Never reported to the panel.
     const model = modelId(ctx);
-    const chatId = ctx?.getCurrentChatId?.() ?? ctx?.chatId;
-    const api = ctx?.chatCompletionSettings;
-    if (!settings.enabled || !model || !settings.models.includes(model) || !chatId
-        || !SOURCES.has(api?.chat_completion_source) || ctx.groupId || ctx.characterId == null
-        || !Array.isArray(ctx.chat) || ctx.onlineStatus === 'no_connection' || ctx.powerUserSettings?.auto_swipe
-        || (ctx.powerUserSettings?.auto_continue?.enabled && ctx.powerUserSettings.auto_continue.allow_chat_completions)) return null;
+    if (!model) return { reason: SKIP_REASONS.NOT_CHAT_COMPLETION };
+    if (!settings.models.includes(model)) return { reason: SKIP_REASONS.MODEL_NOT_ALLOWED };
+    if (ctx.groupId) return { reason: SKIP_REASONS.GROUP_CHAT };
+    const chatId = ctx.getCurrentChatId?.() ?? ctx.chatId;
+    if (!chatId || ctx.characterId == null || !Array.isArray(ctx.chat)) return { reason: SKIP_REASONS.NO_CHAT };
+    const api = ctx.chatCompletionSettings;
+    if (!SOURCES.has(api?.chat_completion_source)) return { reason: SKIP_REASONS.UNSUPPORTED_SOURCE };
+    if (ctx.onlineStatus === 'no_connection') return { reason: SKIP_REASONS.OFFLINE };
+    if (ctx.powerUserSettings?.auto_swipe) return { reason: SKIP_REASONS.AUTO_SWIPE };
+    const autoContinue = ctx.powerUserSettings?.auto_continue;
+    if (autoContinue?.enabled && autoContinue.allow_chat_completions) return { reason: SKIP_REASONS.AUTO_CONTINUE };
     return {
-        chat: ctx.chat, chatId, char: ctx.characterId, model,
-        source: api.chat_completion_source, url: api.custom_url,
-        proxy: api.reverse_proxy, stream: api.stream_openai, preset: api.preset_settings_openai,
+        scope: {
+            chat: ctx.chat, chatId, char: ctx.characterId, model,
+            source: api.chat_completion_source, url: api.custom_url,
+            proxy: api.reverse_proxy, stream: api.stream_openai, preset: api.preset_settings_openai,
+        },
     };
 }
 
@@ -28,11 +60,26 @@ function sameScope(left, right) {
     return !!left && !!right && Object.keys(left).every(key => left[key] === right[key]);
 }
 
+export function installFetch(target = globalThis, createHandler) {
+    const currentFetch = target.fetch;
+    const desc = Object.getOwnPropertyDescriptor(target, 'fetch');
+    const lwBaseKey = Symbol.for('lwbox.fetchBase');
+    const lwComposedKey = Symbol.for('lwbox.fetch.composed');
+    const baseFetch = target[lwBaseKey];
+    const lwbox = typeof baseFetch === 'function' && (currentFetch?.[lwComposedKey]
+        || (typeof desc?.get === 'function' && typeof desc?.set === 'function'));
+    // Keep lwbox outside the retry handler: its setter composes middleware around the new base.
+    const handler = createHandler((lwbox ? baseFetch : currentFetch).bind(target));
+    target.fetch = handler;
+    return handler;
+}
+
 export function createIntegration({ getContext, read, nativeFetch, report, wait, now = () => performance.now() }) {
     let armed = null;
     let ticket = null;
     let live = null;
-    const getScope = () => scopeFor(getContext(), read());
+    const getScope = (settings = read()) => evaluateScope(getContext(), settings).scope ?? null;
+    const skip = reason => { report('skipped', 0, 0, reason); };
 
     function clearPending() {
         armed = null;
@@ -52,27 +99,51 @@ export function createIntegration({ getContext, read, nativeFetch, report, wait,
         // Built-in background requests have a distinct type, and never own a ticket.
         if (dryRun || type === 'quiet') return;
         cancel();
+        // An automatic trigger can share a foreground type, so clear any older ticket first.
+        if (options?.automatic_trigger) return;
+        const settings = read();
+        if (settings.enabled !== true) return;
         const kind = type ?? 'normal';
-        if (!['normal', 'regenerate'].includes(kind) || options?.automatic_trigger) return;
-        const scope = getScope();
-        if (scope) armed = { scope, kind };
+        if (!TYPES.has(kind)) return skip(SKIP_REASONS.UNSUPPORTED_TYPE);
+        const { scope, reason } = evaluateScope(getContext(), settings);
+        if (!scope) return skip(reason);
+        armed = { scope, kind };
     }
 
     function request(data) {
         if (!armed || ((data?.type ?? 'normal') !== armed.kind)) return;
         const { scope } = armed;
         clearPending();
-        if (!sameScope(scope, getScope()) || data?.model !== scope.model || data?.chat_completion_source !== scope.source
-            || !Array.isArray(data?.messages) || data.tools?.length || data.tool_choice || data.json_schema
-            || (data.response_format?.type && data.response_format.type !== 'text')
-            || data.request_images || data.modalities?.includes?.('audio') || data.modalities?.includes?.('image')
-            || data.enable_web_search || Number(data.n ?? 1) > 1) return;
+        const settings = read();
+        if (settings.enabled !== true) return;
+        if (!Array.isArray(data?.messages)) return skip(SKIP_REASONS.INVALID_PAYLOAD);
+        if (!sameScope(scope, getScope(settings)) || data.model !== scope.model || data.chat_completion_source !== scope.source) {
+            return skip(SKIP_REASONS.SCOPE_CHANGED);
+        }
+        if (data.tools?.length || data.tool_choice) return skip(SKIP_REASONS.TOOLS);
+        if (data.json_schema || (data.response_format != null && data.response_format.type !== 'text')) {
+            return skip(SKIP_REASONS.STRUCTURED_OUTPUT);
+        }
+        if (data.request_images || data.modalities?.includes?.('audio') || data.modalities?.includes?.('image')) {
+            return skip(SKIP_REASONS.MULTIMODAL);
+        }
+        // SillyTavern sends the search flag for Custom as well, but its backend ignores it there.
+        if (data.chat_completion_source !== 'custom' && data.enable_web_search) return skip(SKIP_REASONS.WEB_SEARCH);
+        if (Number(data.n ?? 1) > 1) return skip(SKIP_REASONS.MULTI_CHOICE);
         const anchor = scope.chat.at(-1);
-        if (!anchor?.is_user || anchor.is_system) return;
+        if (!anchor || anchor.is_system) return skip(SKIP_REASONS.INVALID_ANCHOR);
+        const snapshot = {
+            anchor, chatLength: scope.chat.length, anchorText: anchor.mes, anchorSwipeId: anchor.swipe_id,
+            anchorSwipesLength: Array.isArray(anchor.swipes) ? anchor.swipes.length : null,
+        };
+        let body;
         try {
-            ticket = { scope, anchor, anchorText: anchor.mes, chatLength: scope.chat.length,
-                body: JSON.stringify(data), stream: data.stream === true, expires: now() + TICKET_TTL };
-        } catch { /* The native caller can handle an invalid payload. */ }
+            body = JSON.stringify(data);
+        } catch {
+            return skip(SKIP_REASONS.INVALID_PAYLOAD);
+        }
+        if (typeof body !== 'string') return skip(SKIP_REASONS.INVALID_PAYLOAD);
+        ticket = { scope, ...snapshot, body, stream: data.stream === true, expires: now() + TICKET_TTL };
     }
 
     function fetch(input, init) {
@@ -85,7 +156,10 @@ export function createIntegration({ getContext, read, nativeFetch, report, wait,
         ticket = null;
         const isUnchanged = () => sameScope(selected.scope, getScope())
             && selected.scope.chat.length === selected.chatLength
-            && selected.scope.chat.at(-1) === selected.anchor && selected.anchor.mes === selected.anchorText;
+            && selected.scope.chat.at(-1) === selected.anchor
+            && selected.anchor.mes === selected.anchorText
+            && selected.anchor.swipe_id === selected.anchorSwipeId
+            && (Array.isArray(selected.anchor.swipes) ? selected.anchor.swipes.length : null) === selected.anchorSwipesLength;
         // If a matched request loses its scope during preparation, do not leak a candidate by falling back.
         if (!isUnchanged()) return Promise.reject(new DOMException('Generation context changed', 'AbortError'));
         return handle(input, init, selected, isUnchanged);
