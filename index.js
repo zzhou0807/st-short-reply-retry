@@ -1,11 +1,12 @@
-import { createIntegration, installFetch, modelId, SKIP_REASONS } from './integration.mjs';
-import { mountPanel } from './panel.js';
+import { createIntegration, installFetch, logDiagnostic, modelId, SKIP_REASONS } from './integration.mjs';
+import { mountPanel, VERSION } from './panel.js';
 import { MAX_RETRIES, MIN_CHARACTERS } from './retry-core.mjs';
 import { normalizeSettings } from './settings.mjs';
 
 const KEY = 'st-short-reply-retry';
 const context = () => globalThis.SillyTavern?.getContext?.();
 const SKIP_MESSAGES = {
+    [SKIP_REASONS.AUTOMATIC_TRIGGER]: '本次为自动触发生成，未启用后台重试。',
     [SKIP_REASONS.UNSUPPORTED_TYPE]: '不支持当前生成方式。',
     [SKIP_REASONS.NOT_CHAT_COMPLETION]: '未使用聊天补全，或未读到当前模型。',
     [SKIP_REASONS.MODEL_NOT_ALLOWED]: '当前模型不在白名单内。',
@@ -22,17 +23,21 @@ const SKIP_MESSAGES = {
     [SKIP_REASONS.WEB_SEARCH]: '当前来源启用了网页搜索。',
     [SKIP_REASONS.MULTI_CHOICE]: '本次请求要求生成多条候选回复。',
     [SKIP_REASONS.INVALID_ANCHOR]: '聊天为空，或最后一条是系统消息。',
-    [SKIP_REASONS.INVALID_PAYLOAD]: '本次请求缺少有效的消息列表，或无法序列化。',
+    [SKIP_REASONS.INVALID_PAYLOAD]: '无法读取本次请求的 JSON 正文，或请求参数无效。',
 };
+const logInit = (loaded, supported) => logDiagnostic(loaded && supported ? 'info' : 'warn',
+    '扩展初始化。', { version: VERSION, loaded, supported });
 
 function init() {
     const ctx = context();
-    if (!ctx?.extensionSettings || document.getElementById(KEY)) return;
-    const read = () => normalizeSettings(context().extensionSettings[KEY]);
+    if (document.getElementById(KEY)) return;
+    if (!ctx?.extensionSettings) return logInit(false, false);
+    const read = () => normalizeSettings(context()?.extensionSettings?.[KEY]);
     const { eventSource, eventTypes } = ctx;
     const required = ['GENERATION_STARTED', 'CHAT_COMPLETION_SETTINGS_READY', 'GENERATION_ENDED', 'GENERATION_STOPPED', 'CHAT_CHANGED'];
-    const supported = typeof globalThis.fetch === 'function' && typeof AbortSignal.prototype.throwIfAborted === 'function'
-        && typeof ctx.getChatCompletionModel === 'function' && required.every(event => !!eventTypes?.[event]);
+    const supported = typeof globalThis.fetch === 'function' && typeof globalThis.AbortSignal?.prototype?.throwIfAborted === 'function'
+        && typeof eventSource?.on === 'function' && typeof ctx.getChatCompletionModel === 'function'
+        && required.every(event => !!eventTypes?.[event]);
     let integration;
     const panel = mountPanel({
         read,
@@ -44,16 +49,24 @@ function init() {
         currentModel: () => modelId(context()),
         cancel: () => integration?.cancel(),
     });
-    if (!panel) return;
-    if (!supported) return panel.report('当前酒馆版本缺少所需的生成接口；扩展不会发起重试。');
+    if (!panel) return logInit(false, supported);
+    if (!supported) {
+        logInit(true, false);
+        return panel.report('当前酒馆版本缺少所需的生成接口；扩展不会发起重试。');
+    }
 
     installFetch(globalThis, nativeFetch => {
         integration = createIntegration({
             getContext: context, read, nativeFetch,
-            report(stage, attempt, _count, detail) {
+            report(stage, attempt, count, detail) {
                 if (stage === 'skipped') {
                     const reason = SKIP_MESSAGES[detail] ?? '本次生成不符合后台重试条件。';
-                    panel.report(`已跳过本次重试：${reason}`, false);
+                    const message = `已跳过本次重试：${reason}`;
+                    const current = context();
+                    logDiagnostic('warn', message, {
+                        stage, reason: detail, model: modelId(current), source: current?.chatCompletionSettings?.chat_completion_source,
+                    });
+                    panel.report(message);
                     return;
                 }
                 const message = {
@@ -64,7 +77,10 @@ function init() {
                     failed: '后台重试已停止，请查看酒馆的错误提示。',
                     cancelled: '已取消本轮后台重试。',
                 }[stage];
-                panel.report(message, stage === 'waiting' || stage === 'reading');
+                const running = stage === 'waiting' || stage === 'reading';
+                const level = stage === 'failed' || stage === 'limit' ? 'warn' : running ? 'debug' : 'info';
+                logDiagnostic(level, message, { stage, attempt, count });
+                panel.report(message, running);
             },
         });
         return integration.fetch;
@@ -76,6 +92,7 @@ function init() {
     eventSource.on(eventTypes.GENERATION_STOPPED, () => integration.cancel());
     eventSource.on(eventTypes.CHAT_CHANGED, () => integration.cancel());
     globalThis.addEventListener('pagehide', () => integration.cancel());
+    logInit(true, true);
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, { once: true });

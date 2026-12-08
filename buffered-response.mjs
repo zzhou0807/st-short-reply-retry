@@ -23,16 +23,26 @@ function readPart(data, google, streaming) {
     const candidate = options?.[0];
     if (options?.length > 1 || (candidate?.index != null && candidate.index !== 0)) return { reason: 'unsupported' };
     const parts = google ? candidate?.content?.parts : data?.responseContent?.parts;
-    const rawFinish = google ? candidate?.finishReason : candidate?.finish_reason;
-    const finished = rawFinish === (google ? 'STOP' : 'stop');
-    if (rawFinish === (google ? 'MAX_TOKENS' : 'length')) return { reason: 'incomplete' };
-    if (data?.promptFeedback?.blockReason || (rawFinish && !finished) || candidate?.message?.refusal || candidate?.delta?.refusal) return { reason: 'blocked' };
+    const rawFinish = google ? (candidate?.finishReason ?? candidate?.finish_reason) : (candidate?.finish_reason ?? candidate?.finishReason);
+    const finish = typeof rawFinish === 'string' ? rawFinish.trim().toLowerCase() : '';
+    const finished = finish === 'stop';
+    if (finish === 'length' || finish === 'max_tokens') return { reason: 'incomplete' };
+    if (data?.promptFeedback?.blockReason || (finish && !finished) || candidate?.message?.refusal || candidate?.delta?.refusal) return { reason: 'blocked' };
+    if (parts != null && !Array.isArray(parts)) return { reason: 'unsupported' };
     if (candidate?.delta?.tool_calls?.length || candidate?.message?.tool_calls?.length || candidate?.delta?.function_call || candidate?.message?.function_call
         || candidate?.delta?.images?.length || candidate?.message?.images?.length || candidate?.delta?.audio || candidate?.message?.audio
-        || parts?.some?.(part => part?.functionCall || part?.inlineData || part?.fileData || part?.executableCode || part?.codeExecutionResult)) return { reason: 'unsupported' };
-    const content = google ? parts?.find?.(part => part && !part.thought)?.text
-        : streaming ? candidate?.delta?.content ?? candidate?.message?.content ?? candidate?.text
-            : candidate?.message?.content ?? candidate?.text;
+        || parts?.some(part => part?.functionCall || part?.inlineData || part?.fileData || part?.executableCode || part?.codeExecutionResult)) return { reason: 'unsupported' };
+    if (google) {
+        const texts = [];
+        for (const part of parts ?? []) {
+            if (part?.thought || part?.text == null) continue;
+            if (typeof part.text !== 'string') return { reason: 'unsupported' };
+            texts.push(part.text);
+        }
+        return { text: texts.join(''), finished, hasCandidate: !!candidate };
+    }
+    const content = streaming ? candidate?.delta?.content ?? candidate?.message?.content ?? candidate?.text
+        : candidate?.message?.content ?? candidate?.text;
     if (content != null && typeof content !== 'string') return { reason: 'unsupported' };
     return { text: content ?? '', finished, hasCandidate: !!candidate };
 }
@@ -54,10 +64,13 @@ export function inspectWire(wire, { stream, source }) {
     let finished = false;
     let candidate = false;
     let done = false;
+    const collectData = line => {
+        if (line === 'data' || line.startsWith('data:')) frame.push(line.slice(5).replace(/^ /, ''));
+    };
     // The trailing string is not a line unless a newline actually ended it.
     for (let i = 0; i < lines.length - 1; i++) {
         const line = lines[i];
-        if (line === 'data' || line.startsWith('data:')) frame.push(line.slice(5).replace(/^ /, ''));
+        collectData(line);
         if (line !== '' || frame.length === 0) continue;
         const payload = frame.join('\n').trim();
         frame = [];
@@ -70,6 +83,11 @@ export function inspectWire(wire, { stream, source }) {
         parts.push(part.text);
         candidate ||= part.hasCandidate;
         finished ||= part.finished;
+    }
+    // Only [DONE] may be dispatched without a terminating blank line; never parse trailing JSON.
+    if (!done) {
+        collectData(lines.at(-1));
+        done = frame.length > 0 && frame.join('\n').trim() === '[DONE]';
     }
     // Neither a gracefully closed socket nor [DONE] alone proves the model finished.
     const terminated = finished && (done || (frame.length === 0 && lines.at(-1) === ''));

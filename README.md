@@ -4,7 +4,7 @@
 
 ## 安装 / 更新
 
-1. 新装：在酒馆打开 **扩展 → 安装扩展**，粘贴 `https://github.com/zzhou0807/st-short-reply-retry`。已安装：在 **扩展 → 管理扩展** 更新到 1.4.0。完成后刷新酒馆页面。
+1. 新装：在酒馆打开 **扩展 → 安装扩展**，粘贴 `https://github.com/zzhou0807/st-short-reply-retry`。已安装：在 **扩展 → 管理扩展** 更新到 1.5.0。完成后刷新酒馆页面，确认面板标题显示 **短回复自动重试 v1.5.0**。
 2. 在 **扩展 → 短回复自动重试** 里添加想重试的模型。切到该模型后点 **添加当前模型**，或一次粘贴多个模型 ID（每行一个）再添加。原有白名单、原 1.0 单模型设置和启用状态会保留。
 3. 检查白名单，再勾选 **启用**（新装默认关闭）。请关闭酒馆内置的 **Auto-swipe（自动滑动）** 和针对聊天补全的自动续写，以免酒馆在本轮之外另外发起生成。
 
@@ -20,8 +20,10 @@
 
 适用于酒馆一对一 **聊天补全** 的文本生成，包括 Custom / OpenAI / OpenRouter 兼容协议及 Google AI Studio / Vertex AI 原生 Gemini。仅对白名单里完全匹配的模型 ID 生效（区分大小写；不按连接名称区分）。群聊、续写、自动滑动、工具调用、多模态输出或结构化输出不会启用后台重试。
 
-Custom 来源的后端会忽略酒馆预设的网页搜索开关，因此即使勾选也可正常重试；其他受支持的来源开启网页搜索时仍会跳过。扩展启用后，如果手动前台生成不符合重试条件，扩展面板的状态栏会显示跳过原因。
+Custom 来源的后端会忽略酒馆预设的网页搜索开关，因此即使勾选也可正常重试；其他受支持的来源开启网页搜索时仍会跳过。扩展启用后，面板会显示前台生成的跳过原因（包括自动触发）。浏览器控制台可按 `[st-short-reply-retry]` 过滤，查看版本、跳过原因、重试进度，以及未关联生成的请求为何直接放行（查看调试日志需开启 Verbose 级别）。
 
-接入按 [酒馆 1.19.1 的聊天补全请求流程](https://github.com/SillyTavern/SillyTavern/blob/82b64a45c34facbc98ff4b9f33c067d3ccab6a17/public/scripts/openai.js) 实现。扩展只匹配酒馆当前生成对应的同源 POST，不改变其它请求，也不保存提示词或发送给额外的服务。流式必须收到协议的正常结束标记（OpenAI 兼容 `finish_reason: stop` 或 Gemini `finishReason: STOP`，只有 `[DONE]` 不够）；非流式验证完整 JSON，且不接受已知异常结束。单个候选最多缓冲 8 MiB。不需要服务器插件或 npm 依赖。
+接入按 [酒馆 1.19.1 的聊天补全请求流程](https://github.com/SillyTavern/SillyTavern/blob/82b64a45c34facbc98ff4b9f33c067d3ccab6a17/public/scripts/openai.js) 实现。1.5.0 在 `fetch()` 时校验并重用实际发出的同源 POST 正文，兼容较晚执行的扩展钩子和重新序列化请求的中间件。只重试已关联的前台生成，不读取未提供字符串正文的 `Request` 流，也不保存提示词或发送给额外的服务。
 
-开发自测（模拟上游，不连接任何模型）：`node --test retry.test.mjs settings.test.mjs`。若沙箱不允许启动测试子进程，可分别运行 `node retry.test.mjs` 和 `node settings.test.mjs`。
+流式必须收到协议的正常结束标记（OpenAI 兼容 `finish_reason` 或 Gemini `finishReason`，不区分大小写）。正常结束之后，流末尾的 `[DONE]` 即使没有空行也会被识别；只有 `[DONE]` 或收到截断的 JSON 帧仍不算完成。非流式验证完整 JSON，且不接受已知异常结束。单个候选最多缓冲 8 MiB。不需要服务器插件或 npm 依赖。
+
+开发自测（模拟上游，不连接任何模型）：分别运行 `node retry.test.mjs` 和 `node settings.test.mjs`。

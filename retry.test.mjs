@@ -15,7 +15,7 @@ const sse = wire => new Response(wire, { headers: { 'Content-Type': 'text/event-
 const json = (body, status = 200) => Response.json(body, { status });
 const normalJson = content => json({ choices: [{ message: { content }, finish_reason: 'stop' }] });
 
-function fixture({ outcomes = [], wait, source = 'custom', stream = true, beforeInstall } = {}) {
+function fixture({ outcomes = [], wait, source = 'custom', stream = true, beforeInstall, useConsole = false } = {}) {
     const settings = { enabled: true, models: ['legacy-model', 'second-model'] };
     const ctx = {
         chat: [{ is_user: true, mes: '一条用户消息' }],
@@ -26,6 +26,7 @@ function fixture({ outcomes = [], wait, source = 'custom', stream = true, before
     };
     const calls = [];
     const stages = [];
+    const diagnostics = [];
     const native = new AbortController();
     const target = {
         fetch(input, init) {
@@ -41,6 +42,7 @@ function fixture({ outcomes = [], wait, source = 'custom', stream = true, before
         extension = createIntegration({
             getContext: () => ctx, read: () => settings, nativeFetch,
             report: (...args) => stages.push(args),
+            debug: useConsole ? undefined : (...args) => diagnostics.push(args),
             wait: wait ?? (async () => {}),
         });
         return extension.fetch;
@@ -58,7 +60,7 @@ function fixture({ outcomes = [], wait, source = 'custom', stream = true, before
         extension.request(data);
         return send(data);
     }
-    return { extension, ctx, settings, begin, send, body, calls, stages, native, target };
+    return { extension, ctx, settings, begin, send, body, calls, stages, diagnostics, native, target };
 }
 
 function assertOriginalRequestReused(f, expectedCalls) {
@@ -186,11 +188,17 @@ test('non-streaming retries at 99 characters and accepts exactly 100', async () 
 
 test('Gemini native stream recognizes finishReason and excludes thoughts', async () => {
     const part = (parts, finishReason) => frame({ candidates: [{ content: { parts }, finishReason }] });
-    const good = part([{ text: finalText }]) + part([], 'STOP');
+    const good = part([{ thought: true, text: long }, {}, { text: finalText.slice(0, 60) }, { text: finalText.slice(60) }])
+        + frame({ candidates: [{ finish_reason: ' sToP ' }] });
     const reasoningOnly = part([{ thought: true, text: long }]) + part([], 'STOP');
     const f = fixture({ source: 'makersuite', outcomes: [() => sse(reasoningOnly), () => sse(good)] });
     assert.equal(await (await f.begin()).text(), good);
     assert.equal(f.calls.length, 2);
+});
+
+test('Gemini native stream rejects non-string text in a later visible part', () => {
+    const wire = frame({ candidates: [{ content: { parts: [{ text: long }, { text: ['not text'] }] }, finishReason: 'STOP' }] });
+    assert.deepEqual(inspectWire(wire, { stream: true, source: 'vertexai' }), { reason: 'unsupported', count: 0 });
 });
 
 test('Gemini non-streaming uses the native backend choices wrapper', async () => {
@@ -209,6 +217,51 @@ test('SSE understands CRLF, comment heartbeats, multi-line data and a normal fin
     assert.equal(inspectWire(delta(long), { stream: true, source: 'custom' }).reason, 'incomplete');
     assert.equal(inspectWire(delta(long) + frame('[DONE]'), { stream: true, source: 'custom' }).reason, 'incomplete');
     assert.equal(inspectWire('data: nope\n\n' + complete(long), { stream: true, source: 'custom' }).reason, 'incomplete');
+});
+
+for (const suffix of ['\n', '']) {
+    test('replays a completed stream with [DONE] at EOF ' + (suffix ? 'with one newline' : 'without a newline'), async () => {
+        const wire = delta(long) + stopFrame + 'data: [DONE]' + suffix;
+        const f = fixture({ outcomes: [() => sse(wire)] });
+        assert.equal(await (await f.begin()).text(), wire);
+        assert.equal(f.calls.length, 1);
+        assert.deepEqual(f.stages.at(-1), ['success', 0, 100]);
+        assert.equal(inspectWire(delta(long) + 'data: [DONE]' + suffix, { stream: true, source: 'custom' }).reason, 'incomplete');
+    });
+}
+
+test('SSE does not accept trailing JSON without a blank line, even after a stop frame', () => {
+    for (const tail of ['data: {"choices":[', 'data: {"choices":[]}\n', stopFrame.trimEnd() + '\n']) {
+        const prefix = delta(long) + stopFrame;
+        assert.deepEqual(inspectWire(prefix + tail, { stream: true, source: 'custom' }), { reason: 'incomplete', count: 100 });
+    }
+    const incompleteStop = delta(long) + stopFrame.trimEnd() + '\ndata: [DONE]';
+    assert.equal(inspectWire(incompleteStop, { stream: true, source: 'custom' }).reason, 'incomplete');
+});
+
+for (const [finish, reason] of [
+    ['STOP', 'finished'], [' sToP ', 'finished'],
+    ['MAX_TOKENS', 'incomplete'], [' MaX_ToKeNs ', 'incomplete'], ['LeNgTh', 'incomplete'],
+    ['END_TURN', 'blocked'], ['Content_Filter', 'blocked'],
+]) {
+    test('Custom normalizes finish_reason ' + JSON.stringify(finish) + ' in SSE and JSON', () => {
+        const stream = delta(long) + frame({ choices: [{ finish_reason: finish }] }) + frame('[DONE]');
+        const body = JSON.stringify({ choices: [{ message: { content: long }, finish_reason: finish }] });
+        assert.deepEqual(inspectWire(stream, { stream: true, source: 'custom' }), { reason, count: 100 });
+        assert.deepEqual(inspectWire(body, { stream: false, source: 'custom' }), { reason, count: reason === 'finished' ? 100 : 0 });
+    });
+}
+
+test('Custom counts empty finish_reason chunks and supports a camelCase final reason', () => {
+    const start = frame({ choices: [{ delta: { content: long.slice(0, 60) }, finish_reason: '' }] });
+    const end = frame({ choices: [{ delta: { content: long.slice(60) }, finishReason: 'STOP' }] });
+    const options = { stream: true, source: 'custom' };
+    assert.deepEqual(inspectWire(start + end, options), { reason: 'finished', count: 100 });
+    assert.deepEqual(inspectWire(start + frame('[DONE]'), options), { reason: 'incomplete', count: 60 });
+    for (const reasons of [{ finish_reason: '' }, { finish_reason: null, finishReason: 'STOP' }]) {
+        const body = JSON.stringify({ choices: [{ message: { content: long }, ...reasons }] });
+        assert.deepEqual(inspectWire(body, { stream: false, source: 'custom' }), { reason: 'finished', count: 100 });
+    }
 });
 
 test('a stream that reaches its token limit is not returned as complete', async () => {
@@ -299,23 +352,39 @@ for (const [name, change] of [
 for (const [name, setup, extra, lifecycle] of [
     ['disabled', f => { f.settings.enabled = false; }],
     ['disabled with an unsupported type', f => { f.settings.enabled = false; }, { type: 'continue' }],
+    ['disabled with an automatic trigger', f => { f.settings.enabled = false; }, {}, { options: { automatic_trigger: true } }],
     ['quiet', () => {}, { type: 'quiet' }],
-    ['dry run', () => {}, { type: 'regenerate' }, { dryRun: true }],
-    ['automatic trigger', () => {}, { type: 'swipe' }, { options: { automatic_trigger: true } }],
 ]) {
     test('passes through silently: ' + name, async () => {
         const f = fixture();
         setup(f);
         await assertSkipped(f, await f.begin(extra, lifecycle));
+        assert.deepEqual(f.diagnostics, []);
     });
 }
 
-test('an automatic generation does not reuse an older foreground ticket of the same type', async () => {
+test('a dry-run start is silent and cannot disturb a pending generation', async () => {
+    const f = fixture({ outcomes: [() => sse(complete(finalText))] });
+    const data = f.body();
+    f.extension.start('swipe', { automatic_trigger: true }, true);
+    assert.deepEqual(f.stages, []);
+    assert.deepEqual(f.diagnostics, []);
+    assert.equal(f.calls.length, 0);
+    f.extension.start(data.type, {}, false);
+    f.extension.request(data);
+    f.extension.start(data.type, {}, true);
+    assert.equal(await (await f.send(data)).text(), complete(finalText));
+    assert.deepEqual(f.stages.map(stage => stage[0]), ['reading', 'success']);
+    assert.deepEqual(f.diagnostics, []);
+});
+
+test('an automatic generation reports its skip and does not reuse older foreground state of the same type', async () => {
     const f = fixture();
     const data = f.body();
     f.extension.start('normal', {}, false);
     f.extension.request(data);
-    await assertSkipped(f, await f.begin({}, { options: { automatic_trigger: true } }));
+    await assertSkipped(f, await f.begin({}, { options: { automatic_trigger: true } }), 'automatic-trigger');
+    assert.deepEqual(f.diagnostics, [['start-already-skipped']]);
 });
 
 test('disabling the extension after start keeps the request skip silent', async () => {
@@ -364,6 +433,8 @@ for (const [name, reason, extra] of [
     ['impersonate', 'unsupported-type', { type: 'impersonate' }],
     ['missing messages', 'invalid-payload', { messages: undefined }],
     ['invalid messages', 'invalid-payload', { messages: {} }],
+    ['malformed modalities', 'invalid-payload', { modalities: { includes: 1 } }],
+    ['non-coercible choice count', 'invalid-payload', { n: { toString: null, valueOf: null } }],
     ['request model mismatch', 'scope-changed', { model: 'second-model' }],
     ['request source mismatch', 'scope-changed', { chat_completion_source: 'openai' }],
 ]) {
@@ -397,14 +468,19 @@ for (const [name, change] of [
     });
 }
 
-test('a serialization failure reports invalid-payload and leaves no ticket behind', async () => {
+test('malformed outgoing JSON reports invalid-payload and consumes pending state', async () => {
     const f = fixture();
     const data = f.body();
-    data.circular = data;
     f.extension.start('normal', {}, false);
     f.extension.request(data);
-    delete data.circular;
-    await assertSkipped(f, await f.send(data), 'invalid-payload');
+    const init = { method: 'POST', signal: f.native.signal, body: '{"messages":[' };
+    await assertSkipped(f, await f.target.fetch(GENERATE_PATH, init), 'invalid-payload');
+    assert.equal(f.calls[0].init, init);
+    assert.match(await (await f.send(data)).text(), /后端的短回复/);
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.calls[1].init.signal, f.native.signal);
+    assert.deepEqual(f.stages, [['skipped', 0, 0, 'invalid-payload']]);
+    assert.deepEqual(f.diagnostics, [['no-generation']]);
 });
 
 test('Custom ignores the preset web search flag and retries the original body unchanged', async () => {
@@ -481,8 +557,10 @@ test('a matched swipe with a stale anchor is rejected before sending any request
     f.extension.start('swipe', {}, false);
     f.extension.request(data);
     f.ctx.chat.at(-1).swipe_id = 0;
+    f.extension.request(data); // A later notification must not refresh an already captured anchor.
     await assert.rejects(f.send(data), { name: 'AbortError' });
     assert.equal(f.calls.length, 0);
+    assert.deepEqual(f.stages, [['cancelled', 0, 0]]);
 });
 
 const lwBaseKey = Symbol.for('lwbox.fetchBase');
@@ -548,18 +626,20 @@ test('an ordinary writable fetch uses the current function and binds it to the t
     assertOriginalRequestReused(f, 2);
 });
 
-test('a marked lwbox wrapper can be identified even without an accessor', async () => {
-    const f = fixture({
-        outcomes: [() => sse(complete('短')), () => sse(complete(finalText))],
-        beforeInstall(target) {
-            target[lwBaseKey] = target.fetch;
-            target.fetch = () => assert.fail('the composed fetch must not be captured for retries');
-            target.fetch[lwComposedKey] = true;
-        },
+for (const markTarget of [false, true]) {
+    test('identifies a lwbox marker on ' + (markTarget ? 'the target' : 'the fetch function') + ' without an accessor', async () => {
+        const f = fixture({
+            outcomes: [() => sse(complete('短')), () => sse(complete(finalText))],
+            beforeInstall(target) {
+                target[lwBaseKey] = target.fetch;
+                target.fetch = () => assert.fail('the composed fetch must not be captured for retries');
+                (markTarget ? target : target.fetch)[lwComposedKey] = true;
+            },
+        });
+        assert.equal(await (await f.begin()).text(), complete(finalText));
+        assertOriginalRequestReused(f, 2);
     });
-    assert.equal(await (await f.begin()).text(), complete(finalText));
-    assertOriginalRequestReused(f, 2);
-});
+}
 
 for (const model of ['legacy-model', 'second-model']) {
     test('retries independently for allowlisted model ' + model, async () => {
@@ -570,20 +650,262 @@ for (const model of ['legacy-model', 'second-model']) {
     });
 }
 
-test('quiet generation and unrelated requests do not consume the exact foreground ticket', async () => {
-    const f = fixture({ outcomes: [() => sse(complete('未拦截')), () => sse(complete('不同路径')), () => sse(complete('不同载荷')), () => sse(complete(finalText))] });
+test('quiet and unrelated requests do not consume the pending foreground generation', async () => {
+    const outcomes = [];
+    const f = fixture({ outcomes });
     const intended = f.body();
     const quiet = f.body({ type: 'quiet', stream: false });
     f.extension.start('normal', {}, false);
+    f.extension.request(intended);
     f.extension.start('quiet', {}, false);
     f.extension.request(quiet);
-    assert.match(await (await f.send(quiet)).text(), /未拦截/);
-    f.extension.request(intended);
-    assert.match(await (await f.send(intended, { input: 'https://example.invalid/api/backends/chat-completions/generate' })).text(), /不同路径/);
-    assert.match(await (await f.send({ ...intended, model: 'second-model' })).text(), /不同载荷/);
+    assert.match(await (await f.send(quiet)).text(), /后端的短回复/);
+    for (const input of ['/api/other', GENERATE_PATH + '/extra', 'https://example.invalid' + GENERATE_PATH,
+        new URL('http://localhost:8123' + GENERATE_PATH), new Request('https://localhost' + GENERATE_PATH, { method: 'POST' })]) {
+        assert.match(await (await f.send(intended, { input })).text(), /后端的短回复/);
+        assert.equal(f.calls.at(-1).input, input);
+    }
+    const request = new Request('http://localhost' + GENERATE_PATH, { method: 'POST', body: '{}' });
+    assert.match(await (await f.target.fetch(request, { method: 'GET' })).text(), /后端的短回复/);
+    const other = f.body({ type: 'impersonate' });
+    f.extension.request(other);
+    assert.match(await (await f.send(other)).text(), /后端的短回复/);
+    assert.deepEqual(f.stages, []);
+    assert.deepEqual(f.diagnostics, [['generation-type-mismatch', { type: 'impersonate', expected: 'normal', ready: true }]]);
+    assert.ok(f.calls.filter(call => call.input !== request).every(call => call.init.signal === f.native.signal));
+
+    const callsBefore = f.calls.length;
+    outcomes[callsBefore] = () => sse(complete(finalText));
     assert.equal(await (await f.send(intended)).text(), complete(finalText));
-    assert.deepEqual(f.stages.map(step => step[0]), ['reading', 'success']);
-    assert.notEqual(f.calls[3].init.signal, f.native.signal);
+    assert.equal(f.calls.length, callsBefore + 1);
+    assert.deepEqual(f.stages.map(stage => stage[0]), ['reading', 'success']);
+    assert.notEqual(f.calls[callsBefore].init.signal, f.native.signal);
+});
+
+test('late settings listeners can edit the prompt and retries replay the final JSON exactly', async () => {
+    const f = fixture({ outcomes: [() => sse(complete('短')), () => sse(complete(finalText))] });
+    const data = f.body();
+    f.extension.start('normal');
+    f.extension.request(data);
+    data.messages[0].content = 'edited by a later listener';
+    data.messages.push({ role: 'system', content: 'added by a later listener' });
+    data.temperature = 0.4;
+    assert.equal(await (await f.send(data)).text(), complete(finalText));
+    assertOriginalRequestReused(f, 2);
+    assert.equal(f.calls[0].init.body, JSON.stringify(data));
+});
+
+for (const [extra, reason] of [
+    [{ tools: [{ type: 'function' }] }, 'tools'],
+    [{ model: 'second-model' }, 'scope-changed'],
+    [{ chat_completion_source: 'openai' }, 'scope-changed'],
+    [{ messages: null }, 'invalid-payload'],
+]) {
+    test('a late outgoing payload change still enforces ' + reason + ' for ' + Object.keys(extra)[0], async () => {
+        const f = fixture();
+        const data = f.body();
+        f.extension.start('normal');
+        f.extension.request(data);
+        assert.deepEqual(f.stages, []);
+        await assertSkipped(f, await f.send({ ...data, ...extra }), reason);
+        assert.equal(f.calls[0].init.body, JSON.stringify({ ...data, ...extra }));
+    });
+}
+
+test('the actual outgoing type and messages can repair a mismatched settings notification', async () => {
+    const f = fixture({ outcomes: [() => sse(complete('短')), () => sse(complete(finalText))] });
+    const data = f.body({ type: 'continue', messages: undefined });
+    f.extension.start('normal');
+    f.extension.request(data);
+    assert.deepEqual(f.stages, []);
+    data.type = 'normal';
+    data.messages = [{ role: 'user', content: 'filled later' }];
+    assert.equal(await (await f.send(data)).text(), complete(finalText));
+    assertOriginalRequestReused(f, 2);
+});
+
+test('outer fetch middleware can change and reserialize the body without running on internal retries', async () => {
+    const f = fixture({ outcomes: [() => normalJson('短'), () => normalJson(finalText)] });
+    const next = f.target.fetch;
+    let middlewareCalls = 0;
+    f.target.fetch = (input, init) => {
+        middlewareCalls++;
+        const data = JSON.parse(init.body);
+        return next(input, { ...init, body: JSON.stringify({ ...data, stream: false, temperature: 0.5 }, null, 2) });
+    };
+    assert.equal((await (await f.begin()).json()).choices[0].message.content, finalText);
+    assertOriginalRequestReused(f, 2);
+    assert.equal(middlewareCalls, 1);
+    assert.equal(f.calls[0].init.body, JSON.stringify(f.body({ stream: false, temperature: 0.5 }), null, 2));
+});
+
+test('retries replay the inspected body even if middleware changes its init object during backoff', async () => {
+    let resume;
+    const f = fixture({
+        outcomes: [() => sse(complete('短')), () => sse(complete(finalText))],
+        wait: () => new Promise(resolve => { resume = resolve; }),
+    });
+    const data = f.body();
+    const body = JSON.stringify(data);
+    const init = { method: 'POST', body };
+    f.extension.start(data.type);
+    f.extension.request(data);
+    const job = f.target.fetch(GENERATE_PATH, init);
+    await tick();
+    init.body = JSON.stringify({ ...data, tools: [{ type: 'function' }] });
+    resume();
+    assert.equal(await (await job).text(), complete(finalText));
+    assertOriginalRequestReused(f, 2);
+    assert.equal(f.calls[0].init.body, body);
+});
+
+const localUrl = 'http://localhost' + GENERATE_PATH;
+for (const [name, input, method] of [
+    ['an absolute string', localUrl, 'pOsT'],
+    ['a path with a query', GENERATE_PATH + '?profile=test', 'POST'],
+    ['a URL object', new URL(localUrl + '?profile=test'), 'POST'],
+    ['a Request with a string override', new Request(localUrl, { method: 'POST', body: 'ignored original body' }), undefined],
+    ['a Request with overridden method and body', new Request(localUrl), 'POST'],
+]) {
+    test('matches same-origin POST using ' + name, async () => {
+        const f = fixture({ outcomes: [() => sse(complete('短')), () => sse(complete(finalText))] });
+        const data = f.body();
+        f.extension.start(data.type);
+        f.extension.request(data);
+        const init = { method, signal: f.native.signal, body: JSON.stringify(data) };
+        assert.equal(await (await f.target.fetch(input, init)).text(), complete(finalText));
+        assertOriginalRequestReused(f, 2);
+        assert.equal(f.calls[0].input, input);
+        if (input instanceof Request) assert.equal(input.bodyUsed, false);
+    });
+}
+
+test('a Request without a string body override is diagnosed and passed through unread', async () => {
+    const f = fixture();
+    const data = f.body();
+    const serialized = JSON.stringify(data);
+    const request = new Request(localUrl, { method: 'POST', body: serialized });
+    f.extension.start(data.type);
+    f.extension.request(data);
+    assert.match(await (await f.target.fetch(request)).text(), /后端的短回复/);
+    assert.deepEqual(f.calls, [{ input: request, init: undefined }]);
+    assert.deepEqual(f.stages, [['skipped', 0, 0, 'invalid-payload']]);
+    assert.equal(request.bodyUsed, false);
+    assert.equal(await request.text(), serialized);
+});
+
+for (const type of ['', undefined, null]) {
+    test('normalizes ' + (type === undefined ? 'undefined' : JSON.stringify(type)) + ' to normal', async () => {
+        const f = fixture({ outcomes: [() => sse(complete('短')), () => sse(complete(finalText))] });
+        assert.equal(await (await f.begin({ type })).text(), complete(finalText));
+        assertOriginalRequestReused(f, 2);
+    });
+}
+
+test('missing signal and settings-ready event do not prevent retries', async () => {
+    const f = fixture({ outcomes: [() => sse(complete('短')), () => sse(complete(finalText))] });
+    f.extension.start('normal');
+    const init = { method: 'POST', body: JSON.stringify(f.body()) };
+    assert.equal(await (await f.target.fetch(GENERATE_PATH, init)).text(), complete(finalText));
+    assertOriginalRequestReused(f, 2);
+    assert.ok(f.calls[0].init.signal instanceof AbortSignal);
+    assert.equal(f.calls[0].init.signal, f.calls[1].init.signal);
+});
+
+for (const requestSignal of [false, true]) {
+    test(requestSignal ? 'links the Request signal when init.signal is omitted' : 'panel cancel works without a host signal', async () => {
+        let bodyCancelled = false;
+        const f = fixture({ outcomes: [() => new Response(new ReadableStream({ cancel() { bodyCancelled = true; } }))] });
+        const data = f.body();
+        f.extension.start(data.type);
+        f.extension.request(data);
+        const input = requestSignal ? new Request(localUrl, { method: 'POST', signal: f.native.signal }) : GENERATE_PATH;
+        const job = f.target.fetch(input, { method: 'POST', body: JSON.stringify(data) });
+        await tick();
+        if (requestSignal) f.native.abort();
+        else f.extension.cancel();
+        await assert.rejects(job, { name: 'AbortError' });
+        assert.equal(bodyCancelled, true);
+        assert.equal(f.calls.length, 1);
+        assert.deepEqual(f.stages.at(-1), ['cancelled', 0, 0]);
+    });
+}
+
+test('a pending foreground generation is still intercepted after 30 seconds', async t => {
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    const f = fixture({ outcomes: [() => sse(complete('短')), () => sse(complete(finalText))] });
+    const data = f.body();
+    f.extension.start(data.type);
+    f.extension.request(data);
+    now += 30_000;
+    assert.equal(performance.now(), 30_000);
+    assert.equal(await (await f.send(data)).text(), complete(finalText));
+    assertOriginalRequestReused(f, 2);
+});
+
+test('generation end clears pending state and an unowned POST is diagnostic-only', async t => {
+    const debug = t.mock.method(console, 'debug', () => {});
+    const f = fixture({ useConsole: true });
+    const data = f.body();
+    f.extension.start(data.type);
+    f.extension.request(data);
+    f.extension.end();
+    await assertSkipped(f, await f.send(data));
+    assert.equal(debug.mock.callCount(), 1);
+    const [prefix, message, details] = debug.mock.calls[0].arguments;
+    assert.equal(prefix, '[st-short-reply-retry]');
+    assert.match(message, /未接管/);
+    assert.equal(details.reason, 'no-generation');
+});
+
+test('a reported start skip survives a quiet request and is not overwritten by the foreground POST', async () => {
+    const f = fixture();
+    const data = f.body({ type: 'continue' });
+    f.extension.start(data.type);
+    f.extension.request(data);
+    assert.match(await (await f.send(f.body({ type: 'quiet' }))).text(), /后端的短回复/);
+    assert.match(await (await f.send(data)).text(), /后端的短回复/);
+    assert.match(await (await f.send(data)).text(), /后端的短回复/);
+    assert.deepEqual(f.stages, [['skipped', 0, 0, 'unsupported-type']]);
+    assert.deepEqual(f.diagnostics, [['start-already-skipped'], ['no-generation']]);
+});
+
+test('generation end, dry runs and concurrent unowned POSTs do not disturb a live retry', async () => {
+    let resume;
+    const f = fixture({
+        outcomes: [() => sse(complete('短')), () => sse(complete('其他请求')), () => sse(complete(finalText))],
+        wait: () => new Promise(resolve => { resume = resolve; }),
+    });
+    const job = f.begin();
+    await tick();
+    f.extension.end();
+    f.extension.start('normal', {}, true);
+    assert.match(await (await f.send(f.body())).text(), /其他请求/);
+    assert.equal(f.calls[1].init.signal, f.native.signal);
+    assert.deepEqual(f.stages.map(stage => stage[0]), ['reading', 'waiting']);
+    assert.deepEqual(f.diagnostics, [['retry-in-progress']]);
+    resume();
+    assert.equal(await (await job).text(), complete(finalText));
+    assert.equal(f.calls.length, 3);
+});
+
+test('a host console override that throws does not prevent an enabled pass-through', async t => {
+    t.mock.method(console, 'debug', () => { throw new Error('host console override'); });
+    const f = fixture({ useConsole: true });
+    await assertSkipped(f, await f.send(f.body()));
+});
+
+test('an unexpected retry error reports failed and releases the session', async () => {
+    const failure = new Error('retry timer failed');
+    const f = fixture({
+        outcomes: [() => sse(complete('短')), () => sse(complete(finalText))],
+        wait: async () => { throw failure; },
+    });
+    await assert.rejects(f.begin(), failure);
+    assert.deepEqual(f.stages.at(-1), ['failed', 0, 0]);
+    assert.equal(await (await f.begin()).text(), complete(finalText));
+    assert.equal(f.calls.length, 2);
 });
 
 test('backoff is bounded and wakeable by cancellation', async () => {

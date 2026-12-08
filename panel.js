@@ -1,6 +1,8 @@
 import { MAX_RETRIES, MIN_CHARACTERS } from './retry-core.mjs';
 import { parseModelLines } from './settings.mjs';
 
+export const VERSION = '1.5.0';
+
 export function mountPanel({ read, save, currentModel, cancel }) {
     const host = document.getElementById('extensions_settings');
     if (!host || document.getElementById('st-short-reply-retry')) return null;
@@ -10,7 +12,7 @@ export function mountPanel({ read, save, currentModel, cancel }) {
     panel.className = 'marginBot10';
     // Static markup only: chat, model, and runtime values never enter HTML.
     panel.innerHTML = `
-        <summary><b>短回复自动重试</b></summary>
+        <summary><b>短回复自动重试 v${VERSION}</b></summary>
         <label class="checkbox_label"><input type="checkbox" data-retry-enabled> 启用（仅对白名单内的模型生效）</label>
         <ul data-retry-models aria-label="模型白名单" hidden></ul>
         <label>添加模型 ID（每行一个）<textarea class="text_pole" rows="3" data-retry-model spellcheck="false"></textarea></label>

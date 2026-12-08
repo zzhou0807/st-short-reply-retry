@@ -2,6 +2,7 @@ import { fetchQualified } from './buffered-response.mjs';
 
 export const GENERATE_PATH = '/api/backends/chat-completions/generate';
 export const SKIP_REASONS = Object.freeze({
+    AUTOMATIC_TRIGGER: 'automatic-trigger',
     UNSUPPORTED_TYPE: 'unsupported-type',
     NOT_CHAT_COMPLETION: 'not-chat-completion',
     MODEL_NOT_ALLOWED: 'model-not-allowed',
@@ -22,7 +23,30 @@ export const SKIP_REASONS = Object.freeze({
 });
 const SOURCES = new Set(['custom', 'openai', 'openrouter', 'makersuite', 'vertexai']);
 const TYPES = new Set(['normal', 'regenerate', 'swipe']);
-const TICKET_TTL = 5000;
+const normalizeType = type => type || 'normal';
+const isRequest = input => typeof Request === 'function' && input instanceof Request;
+
+function isGeneratePost(input, init, origin) {
+    const request = isRequest(input);
+    if (String(init?.method ?? (request ? input.method : 'GET')).toUpperCase() !== 'POST') return false;
+    if (input === GENERATE_PATH) return true;
+    let url;
+    try {
+        if (typeof input === 'string' || request) url = new URL(request ? input.url : input, origin);
+        else if (input instanceof URL) url = input;
+    } catch {
+        return false;
+    }
+    return url?.origin === origin && url.pathname === GENERATE_PATH;
+}
+
+export function logDiagnostic(level, message, details) {
+    try {
+        globalThis.console?.[level]?.('[st-short-reply-retry]', message, details);
+    } catch {
+        // Logging must not change generation behavior, even if a host overrides the console.
+    }
+}
 
 export function modelId(ctx) {
     if (ctx?.mainApi !== 'openai') return '';
@@ -60,6 +84,46 @@ function sameScope(left, right) {
     return !!left && !!right && Object.keys(left).every(key => left[key] === right[key]);
 }
 
+function snapshotAnchor(chat) {
+    const anchor = chat.at(-1);
+    if (!anchor || anchor.is_system) return null;
+    return {
+        anchor, chatLength: chat.length, anchorText: anchor.mes, anchorSwipeId: anchor.swipe_id,
+        anchorSwipesLength: Array.isArray(anchor.swipes) ? anchor.swipes.length : null,
+    };
+}
+
+function sameAnchor(chat, snapshot) {
+    const { anchor } = snapshot;
+    return chat.length === snapshot.chatLength && chat.at(-1) === anchor && !anchor.is_system
+        && anchor.mes === snapshot.anchorText && anchor.swipe_id === snapshot.anchorSwipeId
+        && (Array.isArray(anchor.swipes) ? anchor.swipes.length : null) === snapshot.anchorSwipesLength;
+}
+
+function payloadSkipReason(payload, scope, currentScope) {
+    if (!sameScope(scope, currentScope) || payload.model !== scope.model || payload.chat_completion_source !== scope.source) {
+        return SKIP_REASONS.SCOPE_CHANGED;
+    }
+    if (payload.tools?.length || payload.tool_choice) return SKIP_REASONS.TOOLS;
+    if (payload.json_schema || (payload.response_format != null && payload.response_format.type !== 'text')) {
+        return SKIP_REASONS.STRUCTURED_OUTPUT;
+    }
+    const { modalities } = payload;
+    if (payload.request_images) return SKIP_REASONS.MULTIMODAL;
+    if (modalities != null) {
+        if (!Array.isArray(modalities) && typeof modalities !== 'string') return SKIP_REASONS.INVALID_PAYLOAD;
+        if (modalities.includes('audio') || modalities.includes('image')) return SKIP_REASONS.MULTIMODAL;
+    }
+    // SillyTavern sends the search flag for Custom as well, but its backend ignores it there.
+    if (scope.source !== 'custom' && payload.enable_web_search) return SKIP_REASONS.WEB_SEARCH;
+    try {
+        if (Number(payload.n ?? 1) > 1) return SKIP_REASONS.MULTI_CHOICE;
+    } catch {
+        return SKIP_REASONS.INVALID_PAYLOAD;
+    }
+    return null;
+}
+
 export function installFetch(target = globalThis, createHandler) {
     const currentFetch = target.fetch;
     const desc = Object.getOwnPropertyDescriptor(target, 'fetch');
@@ -67,6 +131,7 @@ export function installFetch(target = globalThis, createHandler) {
     const lwComposedKey = Symbol.for('lwbox.fetch.composed');
     const baseFetch = target[lwBaseKey];
     const lwbox = typeof baseFetch === 'function' && (currentFetch?.[lwComposedKey]
+        || target[lwComposedKey]
         || (typeof desc?.get === 'function' && typeof desc?.set === 'function'));
     // Keep lwbox outside the retry handler: its setter composes middleware around the new base.
     const handler = createHandler((lwbox ? baseFetch : currentFetch).bind(target));
@@ -74,16 +139,24 @@ export function installFetch(target = globalThis, createHandler) {
     return handler;
 }
 
-export function createIntegration({ getContext, read, nativeFetch, report, wait, now = () => performance.now() }) {
+export function createIntegration({
+    getContext, read, nativeFetch, report, wait,
+    origin = globalThis.location?.origin || 'http://localhost',
+    debug = (reason, context) => logDiagnostic('debug', '未接管本次聊天补全请求。', { reason, ...context }),
+}) {
     let armed = null;
-    let ticket = null;
+    let lastStartSkipped = false;
     let live = null;
     const getScope = (settings = read()) => evaluateScope(getContext(), settings).scope ?? null;
     const skip = reason => { report('skipped', 0, 0, reason); };
+    const skipStart = reason => {
+        lastStartSkipped = true;
+        skip(reason);
+    };
 
     function clearPending() {
         armed = null;
-        ticket = null;
+        lastStartSkipped = false;
     }
 
     function cancel() {
@@ -96,95 +169,100 @@ export function createIntegration({ getContext, read, nativeFetch, report, wait,
     }
 
     function start(type, options, dryRun) {
-        // Built-in background requests have a distinct type, and never own a ticket.
+        // A dry run or quiet generation can occur inside another generation.
         if (dryRun || type === 'quiet') return;
         cancel();
-        // An automatic trigger can share a foreground type, so clear any older ticket first.
-        if (options?.automatic_trigger) return;
         const settings = read();
         if (settings.enabled !== true) return;
-        const kind = type ?? 'normal';
-        if (!TYPES.has(kind)) return skip(SKIP_REASONS.UNSUPPORTED_TYPE);
+        if (options?.automatic_trigger) return skipStart(SKIP_REASONS.AUTOMATIC_TRIGGER);
+        const kind = normalizeType(type);
+        if (!TYPES.has(kind)) return skipStart(SKIP_REASONS.UNSUPPORTED_TYPE);
         const { scope, reason } = evaluateScope(getContext(), settings);
-        if (!scope) return skip(reason);
-        armed = { scope, kind };
+        if (!scope) return skipStart(reason);
+        armed = { scope, kind, ready: false, snapshot: null };
     }
 
     function request(data) {
-        if (!armed || ((data?.type ?? 'normal') !== armed.kind)) return;
-        const { scope } = armed;
-        clearPending();
-        const settings = read();
-        if (settings.enabled !== true) return;
-        if (!Array.isArray(data?.messages)) return skip(SKIP_REASONS.INVALID_PAYLOAD);
-        if (!sameScope(scope, getScope(settings)) || data.model !== scope.model || data.chat_completion_source !== scope.source) {
-            return skip(SKIP_REASONS.SCOPE_CHANGED);
+        if (!armed || data?.type === 'quiet') return;
+        armed.ready = true;
+        if (normalizeType(data?.type) === armed.kind) {
+            // The host has prepared its swipe/turn. Retain this anchor, not the still-mutable prompt.
+            armed.snapshot ??= snapshotAnchor(armed.scope.chat);
         }
-        if (data.tools?.length || data.tool_choice) return skip(SKIP_REASONS.TOOLS);
-        if (data.json_schema || (data.response_format != null && data.response_format.type !== 'text')) {
-            return skip(SKIP_REASONS.STRUCTURED_OUTPUT);
-        }
-        if (data.request_images || data.modalities?.includes?.('audio') || data.modalities?.includes?.('image')) {
-            return skip(SKIP_REASONS.MULTIMODAL);
-        }
-        // SillyTavern sends the search flag for Custom as well, but its backend ignores it there.
-        if (data.chat_completion_source !== 'custom' && data.enable_web_search) return skip(SKIP_REASONS.WEB_SEARCH);
-        if (Number(data.n ?? 1) > 1) return skip(SKIP_REASONS.MULTI_CHOICE);
-        const anchor = scope.chat.at(-1);
-        if (!anchor || anchor.is_system) return skip(SKIP_REASONS.INVALID_ANCHOR);
-        const snapshot = {
-            anchor, chatLength: scope.chat.length, anchorText: anchor.mes, anchorSwipeId: anchor.swipe_id,
-            anchorSwipesLength: Array.isArray(anchor.swipes) ? anchor.swipes.length : null,
-        };
-        let body;
-        try {
-            body = JSON.stringify(data);
-        } catch {
-            return skip(SKIP_REASONS.INVALID_PAYLOAD);
-        }
-        if (typeof body !== 'string') return skip(SKIP_REASONS.INVALID_PAYLOAD);
-        ticket = { scope, ...snapshot, body, stream: data.stream === true, expires: now() + TICKET_TTL };
     }
 
     function fetch(input, init) {
-        // Only the exact same-origin POST and body just prepared by SillyTavern's sendOpenAIRequest.
-        // Requests from other extensions, alternate URLs, or mismatched bodies are untouched.
-        if (ticket && now() > ticket.expires) ticket = null;
-        if (!ticket || live || input !== GENERATE_PATH || String(init?.method).toUpperCase() !== 'POST'
-            || init.body !== ticket.body || !init.signal?.addEventListener) return nativeFetch(input, init);
-        const selected = ticket;
-        ticket = null;
-        const isUnchanged = () => sameScope(selected.scope, getScope())
-            && selected.scope.chat.length === selected.chatLength
-            && selected.scope.chat.at(-1) === selected.anchor
-            && selected.anchor.mes === selected.anchorText
-            && selected.anchor.swipe_id === selected.anchorSwipeId
-            && (Array.isArray(selected.anchor.swipes) ? selected.anchor.swipes.length : null) === selected.anchorSwipesLength;
-        // If a matched request loses its scope during preparation, do not leak a candidate by falling back.
-        if (!isUnchanged()) return Promise.reject(new DOMException('Generation context changed', 'AbortError'));
-        return handle(input, init, selected, isUnchanged);
+        if (!isGeneratePost(input, init, origin)) return nativeFetch(input, init);
+        if (live) {
+            if (read().enabled === true) debug('retry-in-progress');
+            return nativeFetch(input, init);
+        }
+        // Never consume a Request's body or other one-shot streams just to inspect them.
+        const body = init?.body;
+        let payload;
+        try {
+            if (typeof body === 'string') payload = JSON.parse(body);
+        } catch {
+            // Invalid JSON is handled like any other uninspectable body.
+        }
+        if (payload?.type === 'quiet') return nativeFetch(input, init);
+
+        const settings = read();
+        const valid = Array.isArray(payload?.messages);
+        if (!armed) {
+            const alreadySkipped = lastStartSkipped;
+            lastStartSkipped = false;
+            if (settings.enabled === true) {
+                // An unowned POST must not acquire a retry session or overwrite the panel.
+                const reason = alreadySkipped ? 'start-already-skipped'
+                    : valid ? 'no-generation' : SKIP_REASONS.INVALID_PAYLOAD;
+                debug(reason);
+            }
+            return nativeFetch(input, init);
+        }
+        const kind = normalizeType(payload?.type);
+        if (valid && kind !== armed.kind) {
+            if (settings.enabled === true) {
+                debug('generation-type-mismatch', { type: typeof kind === 'string' ? kind : '(invalid)', expected: armed.kind, ready: armed.ready });
+            }
+            return nativeFetch(input, init);
+        }
+
+        const { scope, snapshot: preparedAnchor } = armed;
+        armed = null;
+        if (settings.enabled !== true) return nativeFetch(input, init);
+        const snapshot = preparedAnchor ?? snapshotAnchor(scope.chat);
+        const reason = !valid ? SKIP_REASONS.INVALID_PAYLOAD
+            : payloadSkipReason(payload, scope, getScope(settings)) ?? (snapshot ? null : SKIP_REASONS.INVALID_ANCHOR);
+        if (reason) {
+            skip(reason);
+            return nativeFetch(input, init);
+        }
+        const isUnchanged = () => sameScope(scope, getScope()) && sameAnchor(scope.chat, snapshot);
+        // Capture the body we validated so later changes to the caller's init cannot alter retries.
+        return handle(input, { ...init, body }, payload.stream === true, scope.source, isUnchanged);
     }
 
-    async function handle(input, init, selected, isUnchanged) {
+    async function handle(input, init, stream, source, isUnchanged) {
         const controller = new AbortController();
         live = controller;
-        const source = init.signal;
+        const hostSignal = init.signal === undefined && isRequest(input) ? input.signal : init.signal;
         const abort = () => controller.abort();
-        if (source.aborted) abort();
-        else source.addEventListener('abort', abort, { once: true });
         const isCurrent = () => live === controller && isUnchanged();
         try {
+            if (hostSignal?.aborted) abort();
+            else if (typeof hostSignal?.addEventListener === 'function') hostSignal.addEventListener('abort', abort, { once: true });
             return await fetchQualified(
                 signal => nativeFetch(input, { ...init, signal, redirect: 'manual' }),
-                { signal: controller.signal, isCurrent, stream: selected.stream, source: selected.scope.source, wait,
+                { signal: controller.signal, isCurrent, stream, source, wait,
                     update: (...args) => { if (live === controller) report(...args); } },
             );
         } catch (error) {
             if (live === controller) report(error?.name === 'AbortError' ? 'cancelled' : 'failed', 0, 0);
             throw error;
         } finally {
-            source.removeEventListener('abort', abort);
             if (live === controller) live = null;
+            if (typeof hostSignal?.removeEventListener === 'function') hostSignal.removeEventListener('abort', abort);
         }
     }
 
